@@ -494,11 +494,7 @@ function parseArgs(argv) {
       else if (arg === '--base') opts.base = val;
       else opts.verifyHash = val;
     } else if (arg === '--help' || arg === '-h') {
-      process.stdout.write(
-        'Usage: node snapshot-hash.mjs [--repo <dir>] [--base <commit>] [--verify-hash <16-hex>]\n' +
-          'Note: --base defaults to HEAD (working-tree-only review); pass --base <commit> explicitly for committed branch/PR reviews.\n'
-      );
-      process.exit(0);
+      return { ...opts, help: true };
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
@@ -512,22 +508,31 @@ function parseArgs(argv) {
 if (isMainScript(import.meta.url)) {
   try {
     const opts = parseArgs(process.argv.slice(2));
-    const result = computeSnapshotHash({ repo: opts.repo, base: opts.base });
-    if (opts.verifyHash !== null) {
-      const matched = result.snapshot_hash === opts.verifyHash;
-      const out = {
-        ...result,
-        expected_hash: opts.verifyHash,
-        matched,
-        ...(matched ? {} : { error: 'snapshot_changed' }),
-      };
-      process.stdout.write(`${JSON.stringify(out, null, 2)}\n`);
-      process.exit(matched ? 0 : 2);
+    if (opts.help) {
+      process.stdout.write(
+        'Usage: node snapshot-hash.mjs [--repo <dir>] [--base <commit>] [--verify-hash <16-hex>]\n' +
+          'Note: --base defaults to HEAD (working-tree-only review); pass --base <commit> explicitly for committed branch/PR reviews.\n'
+      );
+      process.exitCode = 0;
+    } else {
+      const result = computeSnapshotHash({ repo: opts.repo, base: opts.base });
+      if (opts.verifyHash !== null) {
+        const matched = result.snapshot_hash === opts.verifyHash;
+        const out = {
+          ...result,
+          expected_hash: opts.verifyHash,
+          matched,
+          ...(matched ? {} : { error: 'snapshot_changed' }),
+        };
+        process.stdout.write(`${JSON.stringify(out, null, 2)}\n`);
+        process.exitCode = matched ? 0 : 2;
+      } else {
+        process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+        process.exitCode = 0;
+      }
     }
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-    process.exit(0);
   } catch (err) {
     process.stderr.write(`${JSON.stringify({ schema: 'truth-lines/snapshot/v1', error: err.message })}\n`);
-    process.exit(1);
+    process.exitCode = 1;
   }
 }

@@ -1201,9 +1201,7 @@ export function verifyRepo(repoRoot) {
         .map(l => l.trim())
         .filter(l => l && !l.startsWith('#'));
       const missingEntries = REQUIRED_SKILL_GITIGNORE_ENTRIES.filter(req => !giLines.includes(req));
-      const negatedEntries = giLines.filter(
-        l => l.startsWith('!') && REQUIRED_SKILL_GITIGNORE_ENTRIES.some(req => l.slice(1) === req)
-      );
+      const negatedEntries = giLines.filter(l => l.startsWith('!'));
       if (missingEntries.length > 0 || negatedEntries.length > 0) {
         errors.push(
           `${tplGiRel}: missing or negated required entries (${[...missingEntries, ...negatedEntries].join(', ')})`

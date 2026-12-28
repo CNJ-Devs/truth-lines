@@ -323,7 +323,7 @@ function resolveCanonicalPath(absPath) {
   let cur = resolved;
   for (;;) {
     try {
-      const real = fs.realpathSync(cur);
+      const real = fs.realpathSync.native(cur);
       return tail.length > 0 ? path.join(real, ...tail) : real;
     } catch (err) {
       if (isAccessDeniedError(err)) throw err;
@@ -545,15 +545,16 @@ function resolvePrimaryWorktreeAnchor(realRoot, gitCommonDir, isBare, env) {
 }
 
 function probeExternalBindingDir(extDir) {
-  const dirCheck = checkDirComponentsSafety(extDir, 'External directory');
+  const normalizedExtDir = normalizeMacSystemAlias(path.resolve(extDir));
+  const dirCheck = checkDirComponentsSafety(normalizedExtDir, 'External directory');
   if (dirCheck.sandboxBlocked) {
     return { present: false, sandboxBlocked: true, unsafeArtifact: false };
   }
   if (!dirCheck.safe) {
     const isSelfArtifact =
-      (dirCheck.symlinkPath && isSameOrInside(dirCheck.symlinkPath, extDir)) ||
+      (dirCheck.symlinkPath && isSameOrInside(dirCheck.symlinkPath, normalizedExtDir)) ||
       (dirCheck.reason === 'non_directory_external_dir' &&
-        checkDirComponentsSafety(path.dirname(extDir), 'External parent').safe);
+        checkDirComponentsSafety(path.dirname(normalizedExtDir), 'External parent').safe);
     return { present: isSelfArtifact, sandboxBlocked: false, unsafeArtifact: isSelfArtifact };
   }
 
@@ -590,6 +591,9 @@ export function detectRepoIdentity(
 ) {
   const insideWorkTree = execGit(realRoot, ['rev-parse', '--is-inside-work-tree'], env)?.trim() === 'true';
   if (!insideWorkTree) {
+    if (remoteName !== undefined) {
+      throw new Error(`Remote "${remoteName}" cannot be used outside a Git repository`);
+    }
     return {
       isGitRepo: false,
       repoDir: realRoot,
@@ -614,7 +618,7 @@ export function detectRepoIdentity(
   }
 
   const rawTop = execGit(realRoot, ['rev-parse', '--show-toplevel'], env)?.trim();
-  const gitTop = rawTop ? fs.realpathSync(rawTop) : realRoot;
+  const gitTop = rawTop ? fs.realpathSync.native(rawTop) : realRoot;
   const rawGitDir = execGit(realRoot, ['rev-parse', '--git-dir'], env)?.trim();
   const rawCommonDir = execGit(realRoot, ['rev-parse', '--git-common-dir'], env)?.trim();
   const gitDir = rawGitDir ? path.resolve(realRoot, rawGitDir) : null;
@@ -642,7 +646,16 @@ export function detectRepoIdentity(
     ...findEnclosingRepoRoots(gitTop),
     ...(mainWorktreeRoot ? findEnclosingRepoRoots(mainWorktreeRoot) : []),
   ]);
-  // Also walk submodule superproject working trees (with cycle guard)
+  // Also walk submodule superproject working trees (with cycle guard & sandbox-safe canonicalization)
+  let probeSandboxBlocked = anchorInfo.probeSandboxBlocked;
+  const safeCanonicalize = target => {
+    try {
+      return resolveCanonicalPath(target);
+    } catch (err) {
+      if (isAccessDeniedError(err)) probeSandboxBlocked = true;
+      return normalizeMacSystemAlias(path.resolve(target));
+    }
+  };
   let curSuper = gitTop;
   const seenSuper = new Set();
   for (;;) {
@@ -651,10 +664,12 @@ export function detectRepoIdentity(
     seenSuper.add(key);
     const superRaw = execGit(curSuper, ['rev-parse', '--show-superproject-working-tree'], env)?.trim();
     if (!superRaw) break;
-    const superTop = resolveCanonicalPath(superRaw);
+    const superTop = safeCanonicalize(superRaw);
     enclosingSet.add(superTop);
     const superGitDir = execGit(superTop, ['rev-parse', '--git-dir'], env)?.trim();
-    if (superGitDir) enclosingSet.add(resolveCanonicalPath(path.resolve(superTop, superGitDir)));
+    if (superGitDir) enclosingSet.add(safeCanonicalize(path.resolve(superTop, superGitDir)));
+    const superCommonDir = execGit(superTop, ['rev-parse', '--git-common-dir'], env)?.trim();
+    if (superCommonDir) enclosingSet.add(safeCanonicalize(path.resolve(superTop, superCommonDir)));
     curSuper = superTop;
   }
   const enclosingRepoRoots = [...enclosingSet];
@@ -676,7 +691,6 @@ export function detectRepoIdentity(
   let remoteAmbiguous = false;
   let candidateRepoIds = [];
   let ambiguousBoundRepoIds = [];
-  let probeSandboxBlocked = anchorInfo.probeSandboxBlocked;
   let repoId = `local:${normalizePosixPath(primaryAnchor)}`;
 
   if (remoteName !== undefined) {
@@ -1048,15 +1062,33 @@ function inspectExternalPrepDrafts(extPaths) {
 }
 
 function checkGitTracked(gitTop, relFromTop, env) {
-  const res = gitExecRaw(gitTop, ['ls-files', '--error-unmatch', '--', relFromTop], env);
-  if (res.errorCode) return { status: 'error', error: res.stderr };
-  if (res.status === 0) return { status: 'tracked', error: null };
-  if (res.status === 1) return { status: 'untracked', error: null };
-  return { status: 'error', error: res.stderr || `git ls-files exited ${res.status}` };
+  const res = gitExecRaw(gitTop, ['--literal-pathspecs', 'ls-files', '--stage', '-z', '--', relFromTop], env);
+  if (res.errorCode || res.status !== 0) {
+    return { status: 'error', error: res.stderr || `git ls-files exited ${res.status}` };
+  }
+  if (!res.stdout) return { status: 'untracked', error: null };
+  for (const entry of res.stdout.split('\0')) {
+    if (!entry) continue;
+    const tabIdx = entry.indexOf('\t');
+    if (tabIdx === -1) continue;
+    const meta = entry.slice(0, tabIdx);
+    const entryPath = entry.slice(tabIdx + 1);
+    if (entryPath === relFromTop) {
+      if (meta.startsWith('100644 ') || meta.startsWith('100755 ')) {
+        return { status: 'tracked', error: null };
+      }
+      return { status: 'untracked', error: null };
+    }
+  }
+  return { status: 'untracked', error: null };
 }
 
 function checkGitIgnored(gitTop, relFromTop, env) {
-  const res = gitExecRaw(gitTop, ['-c', 'core.excludesFile=/dev/null', 'check-ignore', '--no-index', '-q', '--', relFromTop], env);
+  const res = gitExecRaw(
+    gitTop,
+    ['-c', 'core.excludesFile=/dev/null', 'check-ignore', '--no-index', '-q', '--', relFromTop],
+    env
+  );
   if (res.errorCode) return { status: 'error', error: res.stderr };
   if (res.status === 0) return { status: 'ignored', error: null };
   if (res.status === 1) return { status: 'not_ignored', error: null };
@@ -1070,7 +1102,7 @@ function checkTruthLinesGitignoreContent(rawText) {
     .map(l => l.trim())
     .filter(l => l && !l.startsWith('#'));
   const missing = REQUIRED_GITIGNORE_ENTRIES.filter(req => !lines.includes(req));
-  const negations = lines.filter(l => l.startsWith('!') && REQUIRED_GITIGNORE_ENTRIES.some(req => l.slice(1) === req));
+  const negations = lines.filter(l => l.startsWith('!'));
   return { ok: missing.length === 0 && negations.length === 0, missing, negations };
 }
 
@@ -1155,43 +1187,6 @@ function inspectInRepoGitignore(repoRoot, repoIdentity, env) {
   };
 }
 
-function stripInlineCodeSpans(line) {
-  let out = '';
-  let i = 0;
-  while (i < line.length) {
-    if (line[i] === '`') {
-      let run = 1;
-      while (i + run < line.length && line[i + run] === '`') run += 1;
-      let closeIdx = -1;
-      let j = i + run;
-      while (j < line.length) {
-        if (line[j] === '`') {
-          let closeRun = 1;
-          while (j + closeRun < line.length && line[j + closeRun] === '`') closeRun += 1;
-          if (closeRun === run) {
-            closeIdx = j;
-            break;
-          }
-          j += closeRun;
-        } else {
-          j += 1;
-        }
-      }
-      if (closeIdx !== -1) {
-        i = closeIdx + run;
-        out += ' ';
-        continue;
-      }
-      out += line.slice(i, i + run);
-      i += run;
-      continue;
-    }
-    out += line[i];
-    i += 1;
-  }
-  return out;
-}
-
 function parseLinkDestination(rawDest) {
   let dest = rawDest.trim();
   if (!dest) return { kind: 'empty' };
@@ -1226,115 +1221,475 @@ function parseLinkDestination(rawDest) {
   }
 }
 
+function isAsciiPunctuation(ch) {
+  return ch !== undefined && /^[!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~]$/.test(ch);
+}
+
+function consumeBalancedDest(text, startIdx) {
+  let i = startIdx;
+  if (text[i] === '<') {
+    i += 1;
+    while (i < text.length) {
+      const ch = text[i];
+      if (ch === '\\' && i + 1 < text.length && isAsciiPunctuation(text[i + 1])) {
+        i += 2;
+        continue;
+      }
+      if (ch === '\n' || ch === '<') return null;
+      if (ch === '>') {
+        return { raw: text.slice(startIdx, i + 1), next: i + 1 };
+      }
+      i += 1;
+    }
+    return null;
+  }
+  let parens = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '\\' && i + 1 < text.length && isAsciiPunctuation(text[i + 1])) {
+      i += 2;
+      continue;
+    }
+    if (ch <= ' ' || ch === '\x7f') break;
+    if (ch === '(') {
+      parens += 1;
+      if (parens > 32) return null;
+    } else if (ch === ')') {
+      if (parens === 0) break;
+      parens -= 1;
+    }
+    i += 1;
+  }
+  if (parens !== 0 || i === startIdx) return null;
+  return { raw: text.slice(startIdx, i), next: i };
+}
+
+function consumeQuotedTitle(text, startIdx) {
+  const open = text[startIdx];
+  const close = open === '(' ? ')' : open;
+  if (open !== '"' && open !== "'" && open !== '(') return null;
+  let i = startIdx + 1;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '\\' && i + 1 < text.length && isAsciiPunctuation(text[i + 1])) {
+      i += 2;
+      continue;
+    }
+    if (open === '(' && ch === '(') return null;
+    if (ch === close) return i + 1;
+    i += 1;
+  }
+  return null;
+}
+
+function countNewlinesBefore(text, idx) {
+  let n = 0;
+  for (let i = 0; i < idx && i < text.length; i += 1) {
+    if (text[i] === '\n') n += 1;
+  }
+  return n;
+}
+
+// CommonMark §4.7 reference link definition parser at the start of a paragraph block.
+function tryConsumeReferenceDef(text) {
+  let i = 0;
+  let leadSpaces = 0;
+  while (i < text.length && text[i] === ' ' && leadSpaces < 3) {
+    i += 1;
+    leadSpaces += 1;
+  }
+  if (text[i] !== '[') return null;
+  i += 1;
+  let hasLabelChar = false;
+  let labelLen = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '\\' && i + 1 < text.length) {
+      hasLabelChar = true;
+      labelLen += 2;
+      i += 2;
+      continue;
+    }
+    if (ch === '[') return null;
+    if (ch === ']') break;
+    if (!/\s/.test(ch)) hasLabelChar = true;
+    labelLen += 1;
+    if (labelLen > 999) return null;
+    i += 1;
+  }
+  if (!hasLabelChar || text[i] !== ']' || text[i + 1] !== ':') return null;
+  i += 2;
+
+  // Optional spaces/tabs and at most one newline before destination
+  while (i < text.length && (text[i] === ' ' || text[i] === '\t')) i += 1;
+  if (text[i] === '\n') {
+    i += 1;
+    while (i < text.length && (text[i] === ' ' || text[i] === '\t')) i += 1;
+  }
+  if (i >= text.length || text[i] === '\n') return null;
+
+  const destOffset = i;
+  const dest = consumeBalancedDest(text, i);
+  if (!dest) return null;
+  i = dest.next;
+
+  // Save valid no-title end position if followed only by spaces/tabs to EOL/EOF
+  const wsStart = i;
+  while (i < text.length && (text[i] === ' ' || text[i] === '\t')) i += 1;
+  const hasInlineWs = i > wsStart;
+  const eolNoTitle = i >= text.length || text[i] === '\n' ? (i < text.length ? i + 1 : i) : -1;
+
+  // Optional title on same line (requires separating whitespace) or next line
+  let titleStart = -1;
+  if (hasInlineWs && i < text.length && text[i] !== '\n') {
+    titleStart = i;
+  } else if (eolNoTitle !== -1 && i < text.length && text[i] === '\n') {
+    let j = i + 1;
+    while (j < text.length && (text[j] === ' ' || text[j] === '\t')) j += 1;
+    if (j < text.length && (text[j] === '"' || text[j] === "'" || text[j] === '(')) {
+      titleStart = j;
+    }
+  }
+
+  if (titleStart !== -1) {
+    const titleEnd = consumeQuotedTitle(text, titleStart);
+    if (titleEnd !== null) {
+      let k = titleEnd;
+      while (k < text.length && (text[k] === ' ' || text[k] === '\t')) k += 1;
+      if (k >= text.length || text[k] === '\n') {
+        const endPos = k < text.length ? k + 1 : k;
+        return { rawDest: dest.raw, destOffset, endPos };
+      }
+    }
+  }
+
+  if (eolNoTitle !== -1) {
+    return { rawDest: dest.raw, destOffset, endPos: eolNoTitle };
+  }
+  return null;
+}
+
+function scanInlineLinksInBlock(text, startLine, links, errors) {
+  let pos = 0;
+  while (pos < text.length) {
+    const ch = text[pos];
+    if (ch === '\\' && pos + 1 < text.length && isAsciiPunctuation(text[pos + 1])) {
+      pos += 2;
+      continue;
+    }
+    if (ch === '`') {
+      let run = 1;
+      while (pos + run < text.length && text[pos + run] === '`') run += 1;
+      let closeIdx = -1;
+      let j = pos + run;
+      while (j < text.length) {
+        if (text[j] === '`') {
+          let closeRun = 1;
+          while (j + closeRun < text.length && text[j + closeRun] === '`') closeRun += 1;
+          if (closeRun === run) {
+            closeIdx = j;
+            break;
+          }
+          j += closeRun;
+        } else {
+          j += 1;
+        }
+      }
+      pos = closeIdx !== -1 ? closeIdx + run : pos + run;
+      continue;
+    }
+    if (ch === '<') {
+      // Skip autolinks (<scheme:...> or <email@host>) and HTML comments (<!-- ... -->)
+      if (text.startsWith('<!--', pos)) {
+        const endComment = text.indexOf('-->', pos + 4);
+        if (endComment !== -1) {
+          pos = endComment + 3;
+          continue;
+        }
+      }
+      const closeGt = text.indexOf('>', pos + 1);
+      if (closeGt !== -1) {
+        const inner = text.slice(pos + 1, closeGt);
+        if (/^[a-zA-Z][a-zA-Z0-9+.-]{1,31}:[^\s<>]*$/.test(inner) || /^[^\s<>@]+@[^\s<>@]+$/.test(inner)) {
+          pos = closeGt + 1;
+          continue;
+        }
+      }
+      pos += 1;
+      continue;
+    }
+    if (ch !== '[') {
+      pos += 1;
+      continue;
+    }
+
+    // Match balanced [...] skipping escaped chars and inline code spans inside label
+    let closeBracket = -1;
+    let bracketDepth = 1;
+    let c = pos + 1;
+    while (c < text.length) {
+      if (text[c] === '\\' && c + 1 < text.length && isAsciiPunctuation(text[c + 1])) {
+        c += 2;
+        continue;
+      }
+      if (text[c] === '`') {
+        let run = 1;
+        while (c + run < text.length && text[c + run] === '`') run += 1;
+        let closeCode = -1;
+        let j = c + run;
+        while (j < text.length) {
+          if (text[j] === '`') {
+            let closeRun = 1;
+            while (j + closeRun < text.length && text[j + closeRun] === '`') closeRun += 1;
+            if (closeRun === run) {
+              closeCode = j;
+              break;
+            }
+            j += closeRun;
+          } else {
+            j += 1;
+          }
+        }
+        c = closeCode !== -1 ? closeCode + run : c + run;
+        continue;
+      }
+      if (text[c] === '[') bracketDepth += 1;
+      else if (text[c] === ']') {
+        bracketDepth -= 1;
+        if (bracketDepth === 0) {
+          closeBracket = c;
+          break;
+        }
+      }
+      c += 1;
+    }
+    if (closeBracket === -1 || text[closeBracket + 1] !== '(') {
+      pos += 1;
+      continue;
+    }
+
+    // Parse inline link destination and optional title per CommonMark §6.3
+    let cur = closeBracket + 2;
+    while (cur < text.length && /\s/.test(text[cur])) cur += 1;
+    if (cur >= text.length) {
+      pos += 1;
+      continue;
+    }
+    if (text[cur] === ')') {
+      // Empty destination [text]()
+      pos = cur + 1;
+      continue;
+    }
+    const destOffset = cur;
+    const dest = consumeBalancedDest(text, cur);
+    if (!dest) {
+      pos += 1;
+      continue;
+    }
+    cur = dest.next;
+    const wsStart = cur;
+    while (cur < text.length && /\s/.test(text[cur])) cur += 1;
+    const hadWs = cur > wsStart;
+    if (cur < text.length && text[cur] !== ')') {
+      if (!hadWs) {
+        pos += 1;
+        continue;
+      }
+      const titleEnd = consumeQuotedTitle(text, cur);
+      if (titleEnd === null) {
+        pos += 1;
+        continue;
+      }
+      cur = titleEnd;
+      while (cur < text.length && /\s/.test(text[cur])) cur += 1;
+    }
+    if (cur >= text.length || text[cur] !== ')') {
+      pos += 1;
+      continue;
+    }
+
+    // Also scan inside the label for nested images (e.g., [![img](a.png)](b.md))
+    const labelText = text.slice(pos + 1, closeBracket);
+    if (labelText.includes('![')) {
+      scanInlineLinksInBlock(labelText, startLine + countNewlinesBefore(text, pos + 1), links, errors);
+    }
+
+    const lineNo = startLine + countNewlinesBefore(text, destOffset);
+    const parsed = parseLinkDestination(dest.raw);
+    if (parsed.kind === 'relative') links.push({ line: lineNo, raw: parsed.raw, target: parsed.target });
+    else if (parsed.kind === 'invalid') errors.push(`line ${lineNo}: ${parsed.error}`);
+    pos = cur + 1;
+  }
+}
+
+function stripBlockquotePrefix(line) {
+  let rest = line;
+  let quoteDepth = 0;
+  for (;;) {
+    const m = rest.match(/^ {0,3}> ?(.*)$/);
+    if (!m) break;
+    quoteDepth += 1;
+    rest = m[1];
+  }
+  return { quoteDepth, body: rest };
+}
+
 export function extractMarkdownRelativeLinks(markdownText) {
   const links = [];
   const errors = [];
-  let fence = null;
   const lines = String(markdownText ?? '').replace(/\r\n?/g, '\n').split('\n');
 
+  let fence = null;
+  let paraLines = [];
+  let paraStartLine = 1;
+  let paraQuoteDepth = 0;
+  let listItemActive = false;
+
+  const flushParagraph = () => {
+    if (paraLines.length === 0) return;
+    let remaining = paraLines.join('\n');
+    let curLine = paraStartLine;
+    // Strip zero or more CommonMark §4.7 reference link definitions from start of paragraph
+    while (remaining.length > 0) {
+      const refDef = tryConsumeReferenceDef(remaining);
+      if (!refDef) break;
+      const defLine = curLine + countNewlinesBefore(remaining, refDef.destOffset);
+      const parsed = parseLinkDestination(refDef.rawDest);
+      if (parsed.kind === 'relative') links.push({ line: defLine, raw: parsed.raw, target: parsed.target });
+      else if (parsed.kind === 'invalid') errors.push(`line ${defLine}: ${parsed.error}`);
+      curLine += countNewlinesBefore(remaining, refDef.endPos);
+      remaining = remaining.slice(refDef.endPos);
+    }
+    if (remaining.trim()) {
+      scanInlineLinksInBlock(remaining, curLine, links, errors);
+    }
+    paraLines = [];
+  };
+
   for (let idx = 0; idx < lines.length; idx += 1) {
-    const line = lines[idx];
     const lineNo = idx + 1;
-    const fm = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
-    if (fm) {
-      if (!fence) {
-        fence = { ch: fm[1][0], len: fm[1].length };
-      } else if (fm[1][0] === fence.ch && fm[1].length >= fence.len && !fm[2].trim()) {
+    const { quoteDepth, body } = stripBlockquotePrefix(lines[idx]);
+
+    // Close an open fenced code block if enclosing blockquote ended
+    if (fence && quoteDepth < fence.quoteDepth) {
+      fence = null;
+    }
+
+    if (fence) {
+      const closeMatch = body.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
+      if (closeMatch && closeMatch[1][0] === fence.ch && closeMatch[1].length >= fence.len) {
         fence = null;
       }
       continue;
     }
-    if (fence) continue;
 
-    // Reference-style link definition: [label]: dest "optional title" (single-line or next-line dest)
-    const refMatch = line.match(/^ {0,3}\[[^\]]+\]:[ \t]*(.*)$/);
-    if (refMatch) {
-      let rawRefDest = refMatch[1].trim();
-      let destLineNo = lineNo;
-      if (!rawRefDest && idx + 1 < lines.length) {
-        const nextLine = lines[idx + 1];
-        if (!/^ {0,3}(?:`{3,}|~{3,})/.test(nextLine) && nextLine.trim()) {
-          rawRefDest = nextLine.trim();
-          destLineNo = lineNo + 1;
-          idx += 1;
-        }
+    // Blank line flushes paragraph
+    if (!body.trim()) {
+      flushParagraph();
+      continue;
+    }
+
+    // Check fenced code block opening (CommonMark §4.5: backtick fence info string cannot contain backticks)
+    const openMatch = body.match(/^( *)(`{3,}|~{3,})(.*)$/);
+    if (openMatch) {
+      const indent = openMatch[1].length;
+      const ch = openMatch[2][0];
+      const len = openMatch[2].length;
+      const info = openMatch[3];
+      const validIndent = indent <= 3 || (listItemActive && indent <= 7);
+      if (validIndent && !(ch === '`' && info.includes('`'))) {
+        flushParagraph();
+        fence = { ch, len, quoteDepth };
+        continue;
       }
-      if (rawRefDest) {
-        const parsed = parseLinkDestination(rawRefDest);
-        if (parsed.kind === 'relative') links.push({ line: destLineNo, raw: parsed.raw, target: parsed.target });
-        else if (parsed.kind === 'invalid') errors.push(`line ${destLineNo}: ${parsed.error}`);
+    }
+
+    // Indented code block (CommonMark §4.4: 4+ spaces or leading tab outside paragraph and outside list)
+    if (paraLines.length === 0 && !listItemActive && /^(?: {4}|\t)/.test(body)) {
+      continue;
+    }
+
+    // Thematic break flushes paragraph
+    if (/^ {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$/.test(body)) {
+      flushParagraph();
+      listItemActive = false;
+      continue;
+    }
+
+    // ATX heading is its own single-line block
+    if (/^ {0,3}#{1,6}(?:[ \t]|$)/.test(body)) {
+      flushParagraph();
+      listItemActive = false;
+      scanInlineLinksInBlock(body, lineNo, links, errors);
+      continue;
+    }
+
+    // List item marker starts a new block
+    const listMatch = body.match(/^( *)(?:[-*+]|\d{1,9}[.)])[ \t]+(.*)$/);
+    if (listMatch && (listMatch[1].length <= 3 || listItemActive)) {
+      flushParagraph();
+      listItemActive = true;
+      paraStartLine = lineNo;
+      paraQuoteDepth = quoteDepth;
+      // Check if list item immediately opens a fenced code block (e.g. "- ```md")
+      const itemFence = listMatch[2].match(/^(`{3,}|~{3,})(.*)$/);
+      if (itemFence && !(itemFence[1][0] === '`' && itemFence[2].includes('`'))) {
+        fence = { ch: itemFence[1][0], len: itemFence[1].length, quoteDepth };
+      } else {
+        paraLines.push(listMatch[2]);
       }
       continue;
     }
 
-    const stripped = stripInlineCodeSpans(line);
-    // Scan inline links [...](dest) supporting nested brackets in labels and one level of balanced parens in dest
-    let pos = 0;
-    while (pos < stripped.length) {
-      const openBracket = stripped.indexOf('[', pos);
-      if (openBracket === -1) break;
-      let backslashes = 0;
-      for (let b = openBracket - 1; b >= 0 && stripped[b] === '\\'; b -= 1) backslashes += 1;
-      if (backslashes % 2 === 1) {
-        pos = openBracket + 1;
-        continue;
-      }
-      let closeBracket = -1;
-      let bracketDepth = 1;
-      for (let c = openBracket + 1; c < stripped.length; c += 1) {
-        if (stripped[c] === '\\' && c + 1 < stripped.length) {
-          c += 1;
-          continue;
-        }
-        if (stripped[c] === '[') bracketDepth += 1;
-        else if (stripped[c] === ']') {
-          bracketDepth -= 1;
-          if (bracketDepth === 0) {
-            closeBracket = c;
-            break;
-          }
-        }
-      }
-      if (closeBracket === -1) {
-        pos = openBracket + 1;
-        continue;
-      }
-      if (stripped[closeBracket + 1] !== '(') {
-        pos = openBracket + 1;
-        continue;
-      }
-      let cursor = closeBracket + 2;
-      let depth = 1;
-      let inAngle = false;
-      while (cursor < stripped.length && depth > 0) {
-        const ch = stripped[cursor];
-        if (ch === '\\' && cursor + 1 < stripped.length) {
-          cursor += 2;
-          continue;
-        }
-        if (ch === '<') inAngle = true;
-        else if (ch === '>') inAngle = false;
-        else if (!inAngle && ch === '(') depth += 1;
-        else if (!inAngle && ch === ')') depth -= 1;
-        cursor += 1;
-      }
-      if (depth === 0) {
-        const rawDest = stripped.slice(closeBracket + 2, cursor - 1);
-        const parsed = parseLinkDestination(rawDest);
-        if (parsed.kind === 'relative') links.push({ line: lineNo, raw: parsed.raw, target: parsed.target });
-        else if (parsed.kind === 'invalid') errors.push(`line ${lineNo}: ${parsed.error}`);
-        pos = cursor;
-      } else {
-        pos = closeBracket + 2;
-      }
+    if (paraLines.length > 0 && quoteDepth !== paraQuoteDepth) {
+      flushParagraph();
     }
+    if (paraLines.length === 0) {
+      if (!/^(?: {2,}|\t)/.test(body)) listItemActive = false;
+      paraStartLine = lineNo;
+      paraQuoteDepth = quoteDepth;
+    }
+    paraLines.push(body);
   }
+  flushParagraph();
   return { links, errors };
 }
 
-function inspectRulesChain({ activeMode, repoRoot, repoIdentity, externalDir, env }) {
+function inspectRulesChain({ activeMode, repoRoot, repoIdentity, externalDir, canonicalExternalDir = null, env }) {
   const isExternal = activeMode === 'external';
-  const entryAbs = isExternal ? path.join(externalDir, EXT_RULES_FILENAME) : path.join(repoRoot, IN_REPO_RULES_REL);
+  let canonicalExtDir = null;
+  if (isExternal) {
+    if (canonicalExternalDir) {
+      canonicalExtDir = canonicalExternalDir;
+    } else {
+      try {
+        canonicalExtDir = resolveCanonicalPath(externalDir);
+      } catch (err) {
+        if (isAccessDeniedError(err)) {
+          return {
+            status: 'blocked',
+            path: EXT_RULES_FILENAME,
+            absPath: path.join(externalDir, EXT_RULES_FILENAME),
+            checkedAbsentPaths: [],
+            files: [],
+            error: `Permission denied accessing external directory: ${err.message}`,
+          };
+        }
+        return {
+          status: 'invalid',
+          path: EXT_RULES_FILENAME,
+          absPath: path.join(externalDir, EXT_RULES_FILENAME),
+          checkedAbsentPaths: [],
+          files: [],
+          error: `Cannot resolve external directory: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+    }
+  }
+  const canonicalRepoRoot = resolveCanonicalPath(repoRoot);
+  const entryAbs = isExternal
+    ? path.join(canonicalExtDir, EXT_RULES_FILENAME)
+    : path.join(canonicalRepoRoot, IN_REPO_RULES_REL);
   const entryDisplay = isExternal ? EXT_RULES_FILENAME : IN_REPO_RULES_REL;
 
   // Check whether optional rules.md exists (preserving EACCES/EPERM as blocked)
@@ -1394,8 +1749,6 @@ function inspectRulesChain({ activeMode, repoRoot, repoIdentity, externalDir, en
         return path.resolve(p);
       }
     });
-  const canonicalExtDir = isExternal ? resolveCanonicalPath(externalDir) : null;
-  const canonicalRepoRoot = resolveCanonicalPath(repoRoot);
 
   while (queue.length > 0) {
     const { absPath, label, isMarkdown } = queue.shift();
@@ -1620,13 +1973,14 @@ function inspectRulesChain({ activeMode, repoRoot, repoIdentity, externalDir, en
   };
 }
 
-function inspectPrepDirInputs({ prepDir, activeMode, repoIdentity, env, homeDir }) {
+function inspectPrepDirInputs({ prepDir, source = 'explicit', activeMode, repoIdentity, env, homeDir }) {
   const expanded = expandHomePath(prepDir, homeDir, '--prep-dir');
   const absPrepDir = path.resolve(expanded);
   const dirCheck = checkDirComponentsSafety(absPrepDir, '--prep-dir');
   if (!dirCheck.safe) {
     return {
       status: dirCheck.sandboxBlocked ? 'blocked' : 'invalid',
+      source,
       path: absPrepDir,
       files: [],
       error: dirCheck.error,
@@ -1634,20 +1988,36 @@ function inspectPrepDirInputs({ prepDir, activeMode, repoIdentity, env, homeDir 
   }
   const normalizedDir = dirCheck.normalizedTarget;
 
+  let canonicalPrepDir = normalizedDir;
   if (activeMode === 'external') {
     const cont = validateExternalContainment(normalizedDir, '--prep-dir', repoIdentity, env, {
-      checkVolatile: false,
+      checkVolatile: true,
       disallowAncestorOfRepo: true,
     });
     if (!cont.safe) {
       return {
         status: cont.sandboxBlocked ? 'blocked' : 'invalid',
+        source,
         path: normalizedDir,
         files: [],
         error: cont.error,
       };
     }
+    canonicalPrepDir = cont.canonicalDir;
   } else {
+    try {
+      canonicalPrepDir = resolveCanonicalPath(normalizedDir);
+    } catch (err) {
+      if (isAccessDeniedError(err)) {
+        return {
+          status: 'blocked',
+          source,
+          path: normalizedDir,
+          files: [],
+          error: `Permission denied resolving --prep-dir: ${err.message}`,
+        };
+      }
+    }
     const gitMetaRoots = [repoIdentity.gitDir, repoIdentity.gitCommonDir]
       .filter(Boolean)
       .map(p => {
@@ -1658,12 +2028,13 @@ function inspectPrepDirInputs({ prepDir, activeMode, repoIdentity, env, homeDir 
         }
       });
     for (const gm of gitMetaRoots) {
-      if (isSameOrInside(normalizedDir, gm)) {
+      if (isSameOrInside(canonicalPrepDir, gm)) {
         return {
           status: 'invalid',
-          path: normalizedDir,
+          source,
+          path: canonicalPrepDir,
           files: [],
-          error: `--prep-dir must not reside inside Git metadata: ${normalizedDir}`,
+          error: `--prep-dir must not reside inside Git metadata: ${canonicalPrepDir}`,
         };
       }
     }
@@ -1671,22 +2042,40 @@ function inspectPrepDirInputs({ prepDir, activeMode, repoIdentity, env, homeDir 
 
   let rootStat;
   try {
-    rootStat = fs.lstatSync(normalizedDir);
+    rootStat = fs.lstatSync(canonicalPrepDir);
   } catch (err) {
     if (err && err.code === 'ENOENT') {
-      return { status: 'missing', path: normalizedDir, files: [], error: null };
+      return { status: 'missing', source, path: canonicalPrepDir, files: [], error: null };
     }
     if (isAccessDeniedError(err)) {
-      return { status: 'blocked', path: normalizedDir, files: [], error: `Permission denied accessing --prep-dir: ${err.message}` };
+      return {
+        status: 'blocked',
+        source,
+        path: canonicalPrepDir,
+        files: [],
+        error: `Permission denied accessing --prep-dir: ${err.message}`,
+      };
     }
-    return { status: 'invalid', path: normalizedDir, files: [], error: err instanceof Error ? err.message : String(err) };
+    return {
+      status: 'invalid',
+      source,
+      path: canonicalPrepDir,
+      files: [],
+      error: err instanceof Error ? err.message : String(err),
+    };
   }
   if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
-    return { status: 'invalid', path: normalizedDir, files: [], error: `--prep-dir must be a regular non-symlink directory: ${normalizedDir}` };
+    return {
+      status: 'invalid',
+      source,
+      path: canonicalPrepDir,
+      files: [],
+      error: `--prep-dir must be a regular non-symlink directory: ${canonicalPrepDir}`,
+    };
   }
 
   const files = [];
-  const stack = [normalizedDir];
+  const stack = [canonicalPrepDir];
   while (stack.length > 0) {
     const cur = stack.pop();
     let names;
@@ -1695,7 +2084,8 @@ function inspectPrepDirInputs({ prepDir, activeMode, repoIdentity, env, homeDir 
     } catch (err) {
       return {
         status: isAccessDeniedError(err) ? 'blocked' : 'invalid',
-        path: normalizedDir,
+        source,
+        path: canonicalPrepDir,
         files: [],
         error: `Cannot read --prep-dir directory "${cur}": ${err instanceof Error ? err.message : String(err)}`,
       };
@@ -1708,7 +2098,8 @@ function inspectPrepDirInputs({ prepDir, activeMode, repoIdentity, env, homeDir 
       } catch (err) {
         return {
           status: isAccessDeniedError(err) ? 'blocked' : 'invalid',
-          path: normalizedDir,
+          source,
+          path: canonicalPrepDir,
           files: [],
           error: `Cannot inspect --prep-dir entry "${child}": ${err instanceof Error ? err.message : String(err)}`,
         };
@@ -1716,7 +2107,8 @@ function inspectPrepDirInputs({ prepDir, activeMode, repoIdentity, env, homeDir 
       if (st.isSymbolicLink()) {
         return {
           status: 'invalid',
-          path: normalizedDir,
+          source,
+          path: canonicalPrepDir,
           files: [],
           error: `--prep-dir must not contain symbolic links: ${child}`,
         };
@@ -1728,19 +2120,21 @@ function inspectPrepDirInputs({ prepDir, activeMode, repoIdentity, env, homeDir 
         if (readRes.status !== 'ok') {
           return {
             status: readRes.status === 'blocked' ? 'blocked' : 'invalid',
-            path: normalizedDir,
+            source,
+            path: canonicalPrepDir,
             files: [],
             error: readRes.error,
           };
         }
         files.push({
-          path: normalizeRelPosix(path.relative(normalizedDir, child)),
+          path: normalizeRelPosix(path.relative(canonicalPrepDir, child)),
           sha256: readRes.sha256,
         });
       } else {
         return {
           status: 'invalid',
-          path: normalizedDir,
+          source,
+          path: canonicalPrepDir,
           files: [],
           error: `--prep-dir must contain only regular files and directories: ${child}`,
         };
@@ -1748,7 +2142,36 @@ function inspectPrepDirInputs({ prepDir, activeMode, repoIdentity, env, homeDir 
     }
   }
   files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-  return { status: 'ok', path: normalizedDir, files, error: null };
+  return { status: 'ok', source, path: canonicalPrepDir, files, error: null };
+}
+
+function inspectExternalGitExcludeLeak(repoIdentity) {
+  if (!repoIdentity.isGitRepo || !repoIdentity.gitCommonDir) {
+    return { status: 'clean', error: null };
+  }
+  const excludePath = path.join(repoIdentity.gitCommonDir, 'info', 'exclude');
+  const readRes = readRegularFileStrict(excludePath, '.git/info/exclude');
+  if (readRes.status === 'missing') return { status: 'clean', error: null };
+  if (readRes.status === 'blocked') return { status: 'blocked', error: readRes.error };
+  if (readRes.status !== 'ok') return { status: 'leak', error: readRes.error };
+  let text;
+  try {
+    text = UTF8_STRICT.decode(readRes.bytes);
+  } catch {
+    return { status: 'leak', error: '.git/info/exclude must be valid UTF-8' };
+  }
+  const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/);
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (/(?:^|\/)\.truth-lines(?:$|\/)/i.test(trimmed)) {
+      return {
+        status: 'leak',
+        error: 'External zero-footprint violation: .git/info/exclude contains a .truth-lines entry',
+      };
+    }
+  }
+  return { status: 'clean', error: null };
 }
 
 function updateHashField(hasher, tag, payload) {
@@ -1758,11 +2181,13 @@ function updateHashField(hasher, tag, payload) {
   hasher.update('\0');
 }
 
-function computeInputsHash({ activeMode, repoId, rules, prepInputs }) {
+function computeInputsHash({ activeMode, repoId, stateRoot, rulesRoot, rules, prepInputs }) {
   const hasher = crypto.createHash('sha256');
   updateHashField(hasher, 'SCHEMA', STATE_SCHEMA);
   updateHashField(hasher, 'MODE', activeMode);
   updateHashField(hasher, 'REPO_ID', repoId);
+  updateHashField(hasher, 'STATE_ROOT', normalizePosixPath(stateRoot));
+  updateHashField(hasher, 'RULES_ROOT', normalizePosixPath(rulesRoot));
   updateHashField(hasher, 'RULES_STATUS', rules.status);
   updateHashField(hasher, 'RULES_ABSENT_COUNT', rules.checkedAbsentPaths.length);
   for (const p of rules.checkedAbsentPaths) {
@@ -1774,6 +2199,8 @@ function computeInputsHash({ activeMode, repoId, rules, prepInputs }) {
     updateHashField(hasher, 'RULES_FILE_SHA256', f.sha256);
   }
   if (prepInputs) {
+    updateHashField(hasher, 'PREP_SOURCE', prepInputs.source ?? 'explicit');
+    updateHashField(hasher, 'PREP_ROOT', normalizePosixPath(prepInputs.path));
     updateHashField(hasher, 'PREP_STATUS', prepInputs.status);
     updateHashField(hasher, 'PREP_FILE_COUNT', prepInputs.files.length);
     for (const f of prepInputs.files) {
@@ -1818,7 +2245,7 @@ export function resolveState({
   if (!repoStat.isDirectory()) {
     throw new Error(`Repository path is not a directory: ${absRepo}`);
   }
-  const realRepoDir = fs.realpathSync(absRepo);
+  const realRepoDir = fs.realpathSync.native(absRepo);
 
   const identity = detectRepoIdentity(realRepoDir, {
     remoteName: remote,
@@ -1849,9 +2276,11 @@ export function resolveState({
     ? { present: false, sandboxBlocked: true, unsafeArtifact: false }
     : probeExternalBindingDir(extPaths.externalDir);
   const extBindingPresent = extProbe.present;
+  const hasMultipleExistingExternalBindings = Boolean(
+    identity.remoteAmbiguous && Array.isArray(identity.ambiguousBoundRepoIds) && identity.ambiguousBoundRepoIds.length > 1
+  );
   const extSandboxBlocked = Boolean(extSafety.sandboxBlocked || extProbe.sandboxBlocked || identity.probeSandboxBlocked);
   const explicitExternal = Boolean(external || rawExtDir !== undefined);
-  const explicitHomeEnv = typeof env?.TRUTH_LINES_HOME === 'string' && env.TRUTH_LINES_HOME.trim() !== '';
 
   let hasInRepoDir = false;
   try {
@@ -1861,20 +2290,29 @@ export function resolveState({
     if (err && err.code !== 'ENOENT') hasInRepoDir = true;
   }
 
-  // Dynamic mode precedence: explicit flags win; otherwise in-repo .truth-lines/ wins; else existing external wakes up.
+  // Dynamic mode precedence: explicit flags win; otherwise in-repo .truth-lines/ wins;
+  // otherwise any existing external binding(s) or blocked external probe activates external mode (fail closed).
   let activeMode = 'in-repo';
   if (explicitExternal) activeMode = 'external';
   else if (inRepo) activeMode = 'in-repo';
   else if (hasInRepoDir) activeMode = 'in-repo';
-  else if (extBindingPresent || (extSandboxBlocked && explicitHomeEnv)) activeMode = 'external';
+  else if (extBindingPresent || hasMultipleExistingExternalBindings || extSandboxBlocked) activeMode = 'external';
 
-  const externalDormant = activeMode === 'in-repo' && extBindingPresent;
-  const unretiredPrepDrafts =
-    (activeMode === 'external' || externalDormant) && !extSandboxBlocked
+  const externalDormant = activeMode === 'in-repo' && (extBindingPresent || hasMultipleExistingExternalBindings);
+  const unretiredPrepDrafts = extSandboxBlocked
+    ? { status: 'blocked', files: [], error: extSafety.error ?? 'External workspace read denied by sandbox' }
+    : activeMode === 'external' || externalDormant
       ? inspectExternalPrepDrafts(extPaths)
-      : extSandboxBlocked && (activeMode === 'external' || externalDormant)
-        ? { status: 'blocked', files: [], error: extSafety.error ?? 'External workspace read denied by sandbox' }
-        : { status: 'none', files: [], error: null };
+      : { status: 'none', files: [], error: null };
+
+  const canonicalExtDir = extSafety.safe && extSafety.canonicalDir ? extSafety.canonicalDir : extPaths.externalDir;
+  const canonicalExtPrepDir = extPaths.isLinkedWorktree
+    ? path.join(canonicalExtDir, 'worktrees', extPaths.worktreeKey, 'prep')
+    : path.join(canonicalExtDir, 'prep');
+  const canonicalExtRuntimeDir = extPaths.isLinkedWorktree
+    ? path.join(canonicalExtDir, 'worktrees', extPaths.worktreeKey, 'runtime')
+    : path.join(canonicalExtDir, 'runtime');
+  const canonicalExtDefaultRules = path.join(canonicalExtDir, EXT_RULES_FILENAME);
 
   const externalSummary = {
     source: extPaths.source,
@@ -1882,11 +2320,11 @@ export function resolveState({
     repoKey: extPaths.repoKey,
     isLinkedWorktree: identity.isLinkedWorktree,
     worktreeKey: extPaths.worktreeKey,
-    externalDir: extPaths.externalDir,
-    prepDir: extPaths.prepDir,
-    runtimeDir: extPaths.runtimeDir,
-    defaultRulesPath: extPaths.defaultRulesPath,
-    bindingPresent: extBindingPresent,
+    externalDir: canonicalExtDir,
+    prepDir: canonicalExtPrepDir,
+    runtimeDir: canonicalExtRuntimeDir,
+    defaultRulesPath: canonicalExtDefaultRules,
+    bindingPresent: extBindingPresent || hasMultipleExistingExternalBindings,
     dormant: externalDormant,
     unretiredPrepDrafts,
     safety: {
@@ -1906,15 +2344,23 @@ export function resolveState({
       footprintLeaks.push(STATE_DIR_NAME);
       reasons.push(`External zero-footprint violation: target repository contains ${STATE_DIR_NAME}`);
     }
+    const excludeCheck = inspectExternalGitExcludeLeak(identity);
+    if (excludeCheck.status === 'blocked') {
+      blocked = true;
+      reasons.push(excludeCheck.error);
+    } else if (excludeCheck.status === 'leak') {
+      footprintLeaks.push('.git/info/exclude');
+      reasons.push(excludeCheck.error);
+    }
     if (extSandboxBlocked) {
       blocked = true;
       reasons.push(extSafety.error ?? 'External workspace read denied by sandbox');
     } else if (!extSafety.safe) {
       reasons.push(extSafety.error ?? 'External workspace failed path safety validation');
     }
-    if (identity.remoteAmbiguous && rawExtDir === undefined) {
+    if (identity.remoteAmbiguous) {
       reasons.push(
-        `Multiple distinct Git remotes detected (${identity.candidateRepoIds.join(', ')}); pass --remote <name> or --external-dir <dir>`
+        `Multiple distinct Git remotes detected (${identity.candidateRepoIds.join(', ')}); pass --remote <name> to select the canonical remote`
       );
     }
     if (unretiredPrepDrafts.status === 'blocked') {
@@ -1946,7 +2392,8 @@ export function resolveState({
       activeMode,
       repoRoot,
       repoIdentity: identity,
-      externalDir: extPaths.externalDir,
+      externalDir: canonicalExtDir,
+      canonicalExternalDir: extSafety.safe ? canonicalExtDir : null,
       env,
     });
     if (rules.status === 'blocked') {
@@ -1957,10 +2404,28 @@ export function resolveState({
     }
   }
 
+  const defaultActivePrepDir =
+    activeMode === 'external' ? canonicalExtPrepDir : path.join(repoRoot, IN_REPO_PREP_REL);
   let prepInputs = null;
   if (prepDir !== undefined) {
     prepInputs = inspectPrepDirInputs({
       prepDir,
+      source: 'explicit',
+      activeMode,
+      repoIdentity: identity,
+      env,
+      homeDir,
+    });
+    if (prepInputs.status === 'blocked') {
+      blocked = true;
+      reasons.push(prepInputs.error);
+    } else if (prepInputs.status === 'invalid') {
+      reasons.push(prepInputs.error);
+    }
+  } else if (activeMode === 'in-repo' || (!extSandboxBlocked && extSafety.safe)) {
+    prepInputs = inspectPrepDirInputs({
+      prepDir: defaultActivePrepDir,
+      source: 'default',
       activeMode,
       repoIdentity: identity,
       env,
@@ -1975,14 +2440,21 @@ export function resolveState({
   }
 
   const state = blocked ? 'blocked' : reasons.length > 0 ? 'broken' : 'ready';
-  const stateRoot = activeMode === 'external' ? extPaths.externalDir : path.join(repoRoot, STATE_DIR_NAME);
-  const activePrepDir =
-    prepInputs ? prepInputs.path : activeMode === 'external' ? extPaths.prepDir : path.join(repoRoot, IN_REPO_PREP_REL);
-  const activeRuntimeDir = activeMode === 'external' ? extPaths.runtimeDir : path.join(repoRoot, IN_REPO_RUNTIME_REL);
+  const stateRoot = activeMode === 'external' ? canonicalExtDir : path.join(repoRoot, STATE_DIR_NAME);
+  const rulesRoot = activeMode === 'external' ? canonicalExtDir : repoRoot;
+  const activePrepDir = prepInputs ? prepInputs.path : defaultActivePrepDir;
+  const activeRuntimeDir = activeMode === 'external' ? canonicalExtRuntimeDir : path.join(repoRoot, IN_REPO_RUNTIME_REL);
 
   const inputsHash =
     state === 'ready'
-      ? computeInputsHash({ activeMode, repoId: identity.repoId, rules, prepInputs })
+      ? computeInputsHash({
+          activeMode,
+          repoId: identity.repoId,
+          stateRoot,
+          rulesRoot,
+          rules,
+          prepInputs,
+        })
       : null;
 
   return {
@@ -2001,6 +2473,7 @@ export function resolveState({
       repoId: identity.repoId,
       selectedRemote: identity.selectedRemote,
       remoteAmbiguous: identity.remoteAmbiguous,
+      ambiguousBoundRepoIds: identity.ambiguousBoundRepoIds,
       candidateRepoIds: identity.candidateRepoIds,
     },
     paths: {
@@ -2008,7 +2481,7 @@ export function resolveState({
       prepDir: activePrepDir,
       runtimeDir: activeRuntimeDir,
       gitignorePath: activeMode === 'in-repo' ? path.join(repoRoot, IN_REPO_GITIGNORE_REL) : null,
-      defaultRulesPath: activeMode === 'external' ? extPaths.defaultRulesPath : path.join(repoRoot, IN_REPO_RULES_REL),
+      defaultRulesPath: activeMode === 'external' ? canonicalExtDefaultRules : path.join(repoRoot, IN_REPO_RULES_REL),
     },
     footprintLeaks,
     gitignore,
@@ -2021,7 +2494,8 @@ export function resolveState({
 
 function main() {
   try {
-    const { values } = parseArgs({
+    const parsedCli = parseArgs({
+      tokens: true,
       options: {
         repo: { type: 'string', default: '.' },
         'in-repo': { type: 'boolean', default: false },
@@ -2034,9 +2508,19 @@ function main() {
         help: { type: 'boolean', short: 'h', default: false },
       },
     });
+    const seenOptions = new Set();
+    for (const token of parsedCli.tokens) {
+      if (token.kind !== 'option') continue;
+      if (seenOptions.has(token.name)) {
+        throw new Error(`Duplicate option: --${token.name}`);
+      }
+      seenOptions.add(token.name);
+    }
+    const { values } = parsedCli;
     if (values.help) {
       process.stdout.write(USAGE);
-      process.exit(0);
+      process.exitCode = 0;
+      return;
     }
     const verifyHash = values['verify-inputs-hash'];
     if (verifyHash !== undefined && !HASH16_RE.test(verifyHash)) {
@@ -2055,7 +2539,8 @@ function main() {
 
     if (res.state !== 'ready') {
       process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
-      process.exit(1);
+      process.exitCode = 1;
+      return;
     }
 
     if (verifyHash !== undefined) {
@@ -2067,14 +2552,15 @@ function main() {
         ...(matched ? {} : { error: 'inputs_changed' }),
       };
       process.stdout.write(`${JSON.stringify(out, null, 2)}\n`);
-      process.exit(matched ? 0 : 2);
+      process.exitCode = matched ? 0 : 2;
+      return;
     }
 
     process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
-    process.exit(0);
+    process.exitCode = 0;
   } catch (err) {
     process.stderr.write(`${JSON.stringify({ schema: STATE_SCHEMA, error: err instanceof Error ? err.message : String(err) })}\n`);
-    process.exit(1);
+    process.exitCode = 1;
   }
 }
 

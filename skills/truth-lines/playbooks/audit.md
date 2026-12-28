@@ -12,9 +12,7 @@ Goal: Stress-test pre-code alignment materials (Functional Spec, Tech Plan, UI/U
    - Identify which dimension rubrics apply (Functional Spec, Tech Plan, UI/UX Anchor, and Cross-Dimension Consistency when 2+ dimensions are present).
 
 2. **Run Stage 1 — Structural Completeness & Rule Inventory**
-   - Audit every applicable rubric item in [Logic-Closure Audit §3](../references/logic-closure-audit.md#3-dimension-rubrics).
-   - Extract concrete, source-anchored atomic rules (`R-01`, ...) and locked technical decisions (`D-01`, ...), preserving stable IDs across rounds.
-   - Flag vague requirements, undefined error/recovery paths, unconfirmed changes to existing contracts, or missing scope boundaries.
+   - Audit every applicable rubric item in [Logic-Closure Audit §3](../references/logic-closure-audit.md#3-dimension-rubrics) and extract the source-anchored atomic rule and technical-decision inventory (`R-01` / `D-01`) per [Logic-Closure Audit §2](../references/logic-closure-audit.md#2-unified-two-stage-audit-engine).
 
 3. **Run Stage 2 — Combinatorial Logic-Closure Reasoning**
    - Stress-test interacting rules across all combinatorial axes in [Logic-Closure Audit §2](../references/logic-closure-audit.md#2-unified-two-stage-audit-engine) and attempt to falsify every candidate counterexample (`J-01`, ...) against the full draft and live code before reporting it.
