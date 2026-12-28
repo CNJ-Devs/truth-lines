@@ -273,10 +273,10 @@ function readIndexEntries(realRepo) {
     }
   }
   if (gitlinks.size > 0) {
-    const verboseRaw = git(realRepo, ['ls-files', '-v', '-z', '--', '.'], { encoding: null });
-    for (const entry of splitNulBuffers(verboseRaw)) {
-      if (entry.length >= 2 && entry[0] === 0x53 && entry[1] === 0x20) {
-        // 'S ' prefix denotes skip-worktree bit set in index
+    const tagRaw = git(realRepo, ['ls-files', '-t', '-z', '--', '.'], { encoding: null });
+    for (const entry of splitNulBuffers(tagRaw)) {
+      if (entry.length >= 2 && (entry[0] === 0x53 || entry[0] === 0x73) && entry[1] === 0x20) {
+        // 'S ' (or 's ' if lowercased) denotes skip-worktree bit set in index (even alongside assume-unchanged)
         const key = entry.subarray(2).toString('hex');
         const gl = gitlinks.get(key);
         if (gl) gl.skipWorktree = true;

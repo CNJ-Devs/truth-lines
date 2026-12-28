@@ -51,6 +51,7 @@ const YAML_ALWAYS_PROHIBITED_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]/;
 const YAML_UNQUOTED_PROHIBITED_RE = /[\x7F\u0080-\u0084\u0086-\u009F]/;
 const FORBIDDEN_LOADER_IDENTIFIERS = new Set(['createRequire', 'getBuiltinModule']);
 const FORBIDDEN_GLOBAL_CONTAINERS = new Set(['globalThis', 'global']);
+// Strictly non-chainable process properties (excludes EventEmitter methods like on/once that return `process`)
 const SAFE_PROCESS_PROPS = new Set([
   'argv',
   'env',
@@ -67,9 +68,8 @@ const SAFE_PROCESS_PROPS = new Set([
   'execPath',
   'hrtime',
   'nextTick',
-  'once',
-  'on',
 ]);
+const SAFE_IMPORT_META_PROPS = new Set(['url', 'filename', 'dirname']);
 const LOADABLE_MODULE_EXT_RE = /\.(?:mjs|js|cjs)$/;
 const SEMVER_RE =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
@@ -112,10 +112,34 @@ function isSafeRelativeManifestPath(p) {
   return !parts.includes('..');
 }
 
-function canonicalFileId(absPath) {
+export function canonicalFileId(absPath) {
   const real = fs.realpathSync.native(absPath);
-  const st = fs.statSync(real);
-  return st.ino ? `${st.dev}:${st.ino}` : real;
+  const st = fs.statSync(real, { bigint: true });
+  return st.ino !== 0n ? `${st.dev}:${st.ino}` : real;
+}
+
+function isContainedRegularFile(containerRealDir, absFile) {
+  const rel = path.relative(containerRealDir, absFile);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return false;
+  const segments = rel.split(path.sep);
+  let cur = containerRealDir;
+  for (let i = 0; i < segments.length; i += 1) {
+    cur = path.join(cur, segments[i]);
+    let st;
+    try {
+      st = fs.lstatSync(cur);
+    } catch {
+      return false;
+    }
+    if (st.isSymbolicLink()) return false;
+    if (i < segments.length - 1) {
+      if (!st.isDirectory()) return false;
+    } else if (!st.isFile()) {
+      return false;
+    }
+  }
+  const realFile = fs.realpathSync.native(absFile);
+  return realFile.startsWith(containerRealDir + path.sep);
 }
 
 function walkEstree(rootNode, visitor) {
@@ -307,6 +331,18 @@ function checkZeroExternalImports(ast, absFile, realSkillRoot, rel, errors) {
         specs.push(arg.value);
       } else {
         errors.push(`${rel}: dynamic or computed import() forbidden in self-contained skill script`);
+      }
+    } else if (node.type === 'MetaProperty' && node.meta?.name === 'import' && node.property?.name === 'meta') {
+      const isAllowedMetaProp =
+        parent?.type === 'MemberExpression' &&
+        !parent.computed &&
+        parentKey === 'object' &&
+        parent.property?.type === 'Identifier' &&
+        SAFE_IMPORT_META_PROPS.has(parent.property.name);
+      if (!isAllowedMetaProp) {
+        errors.push(
+          `${rel}: indirect, computed, or non-allowlisted access to import.meta forbidden in self-contained skill script`
+        );
       }
     } else if (node.type === 'Identifier') {
       if (FORBIDDEN_LOADER_IDENTIFIERS.has(node.name)) {
@@ -757,6 +793,10 @@ export function verifyRepo(repoRoot) {
       errors.push(`Missing required JSON file: ${rel}`);
       continue;
     }
+    if (!isContainedRegularFile(root, abs)) {
+      errors.push(`Required JSON file must be a contained non-symlink regular file: ${rel}`);
+      continue;
+    }
     jsonFiles.push(abs);
     try {
       const raw = fs.readFileSync(abs, 'utf8');
@@ -975,9 +1015,7 @@ export function verifyRepo(repoRoot) {
             const sourcePluginJson = path.join(realSource, '.claude-plugin/plugin.json');
             if (
               (realSource !== root && !realSource.startsWith(root + path.sep)) ||
-              !fs.existsSync(sourcePluginJson) ||
-              fs.lstatSync(sourcePluginJson).isSymbolicLink() ||
-              !fs.lstatSync(sourcePluginJson).isFile()
+              !isContainedRegularFile(realSource, sourcePluginJson)
             ) {
               errors.push(
                 `.claude-plugin/marketplace.json plugin "${p.name}" source does not resolve to a contained plugin.json: ${p.source}`
@@ -1343,13 +1381,23 @@ export function verifyRepo(repoRoot) {
       errors.push(`${SKILL_REL}/SKILL.md must not declare multiple Mode/Playbook routing tables`);
     }
     const routeTable = routeTables.length === 1 ? routeTables[0] : null;
-    const modeColIdx = routeTable ? routeTable.headerCells.findIndex(h => /^mode$/i.test(h)) : -1;
-    const playbookColIdx = routeTable ? routeTable.headerCells.findIndex(h => /^playbook$/i.test(h)) : -1;
+    const modeColIndices = routeTable
+      ? routeTable.headerCells.map((h, i) => (/^mode$/i.test(h) ? i : -1)).filter(i => i !== -1)
+      : [];
+    const playbookColIndices = routeTable
+      ? routeTable.headerCells.map((h, i) => (/^playbook$/i.test(h) ? i : -1)).filter(i => i !== -1)
+      : [];
+    if (routeTable && (modeColIndices.length !== 1 || playbookColIndices.length !== 1)) {
+      errors.push(`${SKILL_REL}/SKILL.md routing table must have exactly one Mode column and one Playbook column`);
+    }
+    const validRouteCols = routeTable && modeColIndices.length === 1 && playbookColIndices.length === 1;
+    const modeColIdx = validRouteCols ? modeColIndices[0] : -1;
+    const playbookColIdx = validRouteCols ? playbookColIndices[0] : -1;
     for (const [mode, expectedTarget] of REQUIRED_SKILL_ROUTES.entries()) {
       if (!skillEdges.has(expectedTarget)) {
         errors.push(`${SKILL_REL}/SKILL.md must link to ${expectedTarget}`);
       }
-      if (!routeTable) continue;
+      if (!validRouteCols) continue;
       const modeRe = new RegExp(`\\b${mode}\\b`, 'i');
       const matchingRows = routeTable.rows.filter(
         cells => cells[modeColIdx] && modeRe.test(cells[modeColIdx].text)

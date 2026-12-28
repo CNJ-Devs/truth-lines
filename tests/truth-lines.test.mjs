@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 import checkRollback from '../.ofidd/scripts/rollback-check.mjs';
 import { computeSnapshotHash } from '../skills/truth-lines/scripts/snapshot-hash.mjs';
-import { verifyRepo } from '../scripts/verify-hygiene.mjs';
+import { canonicalFileId, verifyRepo } from '../scripts/verify-hygiene.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SNAPSHOT_CLI = path.join(REPO_ROOT, 'skills/truth-lines/scripts/snapshot-hash.mjs');
@@ -309,6 +309,25 @@ describe('snapshot-hash.mjs', () => {
         fs.rmSync(pollutedFixture, { recursive: true, force: true });
       }
 
+      // Standalone execution outside the repository (zero node_modules in any ancestor) must succeed without npm install
+      const standaloneSkillDir = makeTempDir('tl-standalone-skill-');
+      try {
+        fs.cpSync(path.join(REPO_ROOT, 'skills/truth-lines'), path.join(standaloneSkillDir, 'truth-lines'), {
+          recursive: true,
+        });
+        const standaloneCli = path.join(standaloneSkillDir, 'truth-lines/scripts/snapshot-hash.mjs');
+        const standaloneRun = spawnSync(process.execPath, [standaloneCli, '--repo', dir], {
+          cwd: standaloneSkillDir,
+          encoding: 'utf8',
+          env: sanitizedGitEnv(),
+        });
+        assert.equal(standaloneRun.status, 0, standaloneRun.stderr);
+        const standaloneJson = JSON.parse(standaloneRun.stdout);
+        assert.equal(standaloneJson.snapshot_hash, parsed.snapshot_hash);
+      } finally {
+        fs.rmSync(standaloneSkillDir, { recursive: true, force: true });
+      }
+
       if (process.platform !== 'win32') {
         const cliLink = path.join(linkDir, 'snapshot-link.mjs');
         fs.symlinkSync(SNAPSHOT_CLI, cliLink);
@@ -472,12 +491,18 @@ describe('snapshot-hash.mjs', () => {
       runGit(parent, ['reset', '--hard', '-q', 'HEAD']);
       runGit(subDir, ['checkout', '-q', 'HEAD~1']);
 
-      // Intentionally absent skip-worktree submodule gitlink (sparse checkout) must keep dirty=false while altering hash
+      // Intentionally absent skip-worktree submodule gitlink (alone AND combined with assume-unchanged) must keep dirty=false while altering hash
       runGit(parent, ['update-index', '--skip-worktree', 'vendor/sub']);
       fs.rmSync(subDir, { recursive: true, force: true });
       const sparseSub = computeSnapshotHash({ repo: parent });
       assert.equal(sparseSub.dirty, false);
       assert.notEqual(sparseSub.snapshot_hash, clean.snapshot_hash);
+      runGit(parent, ['update-index', '--assume-unchanged', 'vendor/sub']);
+      runGit(parent, ['update-index', '--skip-worktree', 'vendor/sub']);
+      const sparseAssumeSub = computeSnapshotHash({ repo: parent });
+      assert.equal(sparseAssumeSub.dirty, false);
+      assert.notEqual(sparseAssumeSub.snapshot_hash, clean.snapshot_hash);
+      runGit(parent, ['update-index', '--no-assume-unchanged', 'vendor/sub']);
       runGit(parent, ['update-index', '--no-skip-worktree', 'vendor/sub']);
       fs.mkdirSync(subDir, { recursive: true });
       runGit(parent, ['-c', 'protocol.file.allow=always', 'submodule', 'update', '--force', '-q', 'vendor/sub']);
@@ -713,8 +738,14 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
 
       const chainDir = path.join(dir, 'skills/truth-lines/references');
       const chainFiles = [];
+      // canonicalFileId must preserve exact 64-bit bigint inode identity (no IEEE-754 Number truncation)
+      const stBig = fs.statSync(dir, { bigint: true });
+      if (stBig.ino !== 0n) {
+        assert.equal(canonicalFileId(dir), `${stBig.dev}:${stBig.ino}`);
+      }
+
       try {
-        const BACK_EDGES = 600;
+        const BACK_EDGES = 1500;
         const N = BACK_EDGES + 1;
         for (let k = 0; k < N; k += 1) {
           const fname = `chain-${String(k).padStart(4, '0')}.md`;
@@ -784,6 +815,10 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
           ["const k = 'getBuiltinModule';\nconst g = process[k];\nconsole.log(g('module'));\n", 'indirect, destructured, computed, or non-allowlisted access to process'],
           ["function load(k) { return process[k]; }\nexport default load;\n", 'indirect, destructured, computed, or non-allowlisted access to process'],
           ["function load(k) { const { [k]: api } = process; return api; }\nexport default load;\n", 'indirect, destructured, computed, or non-allowlisted access to process'],
+          ["const p = process.on('exit', () => {});\nconsole.log(p['getBuiltin' + 'Module']('node:module'));\n", 'indirect, destructured, computed, or non-allowlisted access to process'],
+          ["const p = process.once('exit', () => {});\nconsole.log(p['getBuiltin' + 'Module']('node:module'));\n", 'indirect, destructured, computed, or non-allowlisted access to process'],
+          ["export const resolved = import.meta.resolve('yaml');\n", 'indirect, computed, or non-allowlisted access to import.meta'],
+          ["const m = import.meta;\nexport const resolved = m.resolve('yaml');\n", 'indirect, computed, or non-allowlisted access to import.meta'],
           ["function f() { const specifier = 'node:fs'; return specifier; }\nawait import(specifier);\n", 'dynamic or computed import()'],
           ["import 'node:no_such_module';\n", 'unknown or unsupported Node built-in import'],
           ["import './not-here.mjs';\n", 'relative import target does not exist or is not a regular file'],
@@ -948,6 +983,33 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
       );
       assert.ok(verifyRepo(dir).errors.some(e => e.includes('must not declare multiple Mode/Playbook routing tables')));
 
+      // Duplicate Mode or Playbook columns inside a single routing table must fail
+      fs.writeFileSync(
+        skillFile,
+        makeRoutingSkill(
+          'Mode | Playbook | Playbook\n--- | --- | ---\n' +
+            'align | [align](playbooks/align.md) | [wrong](playbooks/audit.md)\n' +
+            'audit | [audit](playbooks/audit.md) | [audit](playbooks/audit.md)\n' +
+            'review | [review](playbooks/review.md) | [review](playbooks/review.md)\n' +
+            'evaluate | [evaluate](playbooks/evaluate.md) | [evaluate](playbooks/evaluate.md)'
+        ),
+        'utf8'
+      );
+      assert.ok(verifyRepo(dir).errors.some(e => e.includes('exactly one Mode column and one Playbook column')));
+
+      fs.writeFileSync(
+        skillFile,
+        makeRoutingSkill(
+          'Mode | Mode | Playbook\n--- | --- | ---\n' +
+            'align | audit | [align](playbooks/align.md)\n' +
+            'audit | audit | [audit](playbooks/audit.md)\n' +
+            'review | review | [review](playbooks/review.md)\n' +
+            'evaluate | evaluate | [evaluate](playbooks/evaluate.md)'
+        ),
+        'utf8'
+      );
+      assert.ok(verifyRepo(dir).errors.some(e => e.includes('exactly one Mode column and one Playbook column')));
+
       fs.writeFileSync(skillFile, `${normSkill}\nSee [ext](https://example.com).\n`, 'utf8');
       assert.ok(verifyRepo(dir).errors.some(e => e.includes('external link forbidden')));
 
@@ -1068,6 +1130,38 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
         assert.ok(rNested.errors.some(e => e.includes('local user path leak')));
       } finally {
         fs.rmSync(path.join(dir, 'nested-plugin'), { recursive: true, force: true });
+      }
+      // Symlinked .claude-plugin directory escaping repo root (root or nested marketplace source) must fail closed
+      if (process.platform !== 'win32') {
+        const extMetaDir = makeTempDir('tl-ext-meta-');
+        try {
+          fs.writeFileSync(
+            path.join(extMetaDir, 'plugin.json'),
+            JSON.stringify({ name: 'extra-plugin', version: '0.1.0', skills: ['./skills/truth-lines'] }, null, 2),
+            'utf8'
+          );
+          const nestedEscDir = path.join(dir, 'nested-esc');
+          fs.mkdirSync(nestedEscDir, { recursive: true });
+          fs.symlinkSync(extMetaDir, path.join(nestedEscDir, '.claude-plugin'));
+          const escMarket = JSON.parse(origMarket);
+          escMarket.plugins.push({ name: 'extra-plugin', version: '0.1.0', source: './nested-esc' });
+          fs.writeFileSync(marketFile, JSON.stringify(escMarket, null, 2), 'utf8');
+          assert.ok(verifyRepo(dir).errors.some(e => e.includes('does not resolve to a contained plugin.json')));
+          fs.rmSync(nestedEscDir, { recursive: true, force: true });
+          fs.writeFileSync(marketFile, origMarket, 'utf8');
+
+          // Also verify root .claude-plugin symlinked outside repo fails closed
+          fs.copyFileSync(marketFile, path.join(extMetaDir, 'marketplace.json'));
+          fs.writeFileSync(path.join(extMetaDir, 'plugin.json'), origPlugin, 'utf8');
+          const rootPluginDir = path.join(dir, '.claude-plugin');
+          fs.rmSync(rootPluginDir, { recursive: true, force: true });
+          fs.symlinkSync(extMetaDir, rootPluginDir);
+          assert.ok(verifyRepo(dir).errors.some(e => e.includes('must be a contained non-symlink regular file')));
+          fs.unlinkSync(rootPluginDir);
+          fs.cpSync(path.join(REPO_ROOT, '.claude-plugin'), rootPluginDir, { recursive: true });
+        } finally {
+          fs.rmSync(extMetaDir, { recursive: true, force: true });
+        }
       }
       fs.writeFileSync(marketFile, origMarket, 'utf8');
 
