@@ -3,7 +3,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { after, before, describe, it } from 'node:test';
+import { after, before, describe, it, mock } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import checkRollback from '../.ofidd/scripts/rollback-check.mjs';
@@ -14,7 +14,29 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..
 const SNAPSHOT_CLI = path.join(REPO_ROOT, 'skills/truth-lines/scripts/snapshot-hash.mjs');
 const HYGIENE_CLI = path.join(REPO_ROOT, 'scripts/verify-hygiene.mjs');
 
-const ISOLATED_TEST_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'tl-test-home-'));
+function hasAncestorEntry(dirPath, entryName) {
+  let cur = fs.realpathSync.native(dirPath);
+  while (true) {
+    if (fs.existsSync(path.join(cur, entryName))) return true;
+    const parent = path.dirname(cur);
+    if (parent === cur) return false;
+    cur = parent;
+  }
+}
+
+function getCleanTempRoot() {
+  const candidates = [os.tmpdir(), '/tmp', '/var/tmp'];
+  for (const cand of candidates) {
+    if (!fs.existsSync(cand)) continue;
+    if (!hasAncestorEntry(cand, 'node_modules') && !hasAncestorEntry(cand, '.git')) {
+      return cand;
+    }
+  }
+  throw new Error('Unable to locate a clean temporary directory without ancestor .git or node_modules');
+}
+
+const CLEAN_TEMP_ROOT = getCleanTempRoot();
+const ISOLATED_TEST_HOME = fs.mkdtempSync(path.join(CLEAN_TEMP_ROOT, 'tl-test-home-'));
 process.once('exit', () => {
   fs.rmSync(ISOLATED_TEST_HOME, { recursive: true, force: true });
 });
@@ -40,7 +62,7 @@ function runGit(dir, args, opts = {}) {
 }
 
 function makeTempDir(prefix) {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  return fs.mkdtempSync(path.join(CLEAN_TEMP_ROOT, prefix));
 }
 
 function initGitRepo(dir) {
@@ -309,17 +331,32 @@ describe('snapshot-hash.mjs', () => {
         fs.rmSync(pollutedFixture, { recursive: true, force: true });
       }
 
-      // Standalone execution outside the repository (zero node_modules in any ancestor) must succeed without npm install
+      // Standalone execution outside the repository (strictly verifying zero node_modules in any ancestor + clearing NODE_PATH)
       const standaloneSkillDir = makeTempDir('tl-standalone-skill-');
       try {
+        assert.equal(hasAncestorEntry(standaloneSkillDir, 'node_modules'), false);
         fs.cpSync(path.join(REPO_ROOT, 'skills/truth-lines'), path.join(standaloneSkillDir, 'truth-lines'), {
           recursive: true,
         });
+        const isolatedEnv = sanitizedGitEnv();
+        delete isolatedEnv.NODE_PATH;
+        // Negative control: confirm a root devDependency (`yaml`) cannot resolve from the isolated skill tree
+        const yamlProbe = spawnSync(
+          process.execPath,
+          ['--input-type=module', '-e', "import 'yaml';"],
+          {
+            cwd: path.join(standaloneSkillDir, 'truth-lines/scripts'),
+            encoding: 'utf8',
+            env: isolatedEnv,
+          }
+        );
+        assert.notEqual(yamlProbe.status, 0, 'Expected isolated skill directory to have no access to repo node_modules');
+
         const standaloneCli = path.join(standaloneSkillDir, 'truth-lines/scripts/snapshot-hash.mjs');
         const standaloneRun = spawnSync(process.execPath, [standaloneCli, '--repo', dir], {
           cwd: standaloneSkillDir,
           encoding: 'utf8',
-          env: sanitizedGitEnv(),
+          env: isolatedEnv,
         });
         assert.equal(standaloneRun.status, 0, standaloneRun.stderr);
         const standaloneJson = JSON.parse(standaloneRun.stdout);
@@ -738,10 +775,32 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
 
       const chainDir = path.join(dir, 'skills/truth-lines/references');
       const chainFiles = [];
-      // canonicalFileId must preserve exact 64-bit bigint inode identity (no IEEE-754 Number truncation)
+      // canonicalFileId must preserve exact 64-bit bigint inode identity (distinguishing adjacent inodes above Number.MAX_SAFE_INTEGER)
       const stBig = fs.statSync(dir, { bigint: true });
       if (stBig.ino !== 0n) {
         assert.equal(canonicalFileId(dir), `${stBig.dev}:${stBig.ino}`);
+      }
+      {
+        const origStatSync = fs.statSync.bind(fs);
+        const realDir = fs.realpathSync.native(dir);
+        const realSkill = fs.realpathSync.native(path.join(dir, 'skills'));
+        const statMock = mock.method(fs, 'statSync', (p, opts) => {
+          const target = String(p);
+          if (target === realDir || target === realSkill) {
+            const bigIno = target === realDir ? 9007199254740992n : 9007199254740993n;
+            return opts?.bigint ? { dev: 1n, ino: bigIno } : { dev: 1, ino: Number(bigIno) };
+          }
+          return origStatSync(p, opts);
+        });
+        try {
+          const idA = canonicalFileId(dir);
+          const idB = canonicalFileId(path.join(dir, 'skills'));
+          assert.equal(idA, '1:9007199254740992');
+          assert.equal(idB, '1:9007199254740993');
+          assert.notEqual(idA, idB);
+        } finally {
+          statMock.mock.restore();
+        }
       }
 
       try {
