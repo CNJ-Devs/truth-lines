@@ -105,47 +105,123 @@ function gitExecRaw(cwd, args, env = process.env) {
   };
 }
 
-function isConfirmedNotGitRepo(res) {
-  return Boolean(
-    res &&
-      !res.errorCode &&
-      !res.signal &&
-      res.status === 128 &&
-      /not a git repository/i.test(res.stderr)
+function isNotGitParentSearchStderr(stderr) {
+  return /not a git repository \(or any (?:of the parent directories|parent up to mount point)/i.test(
+    String(stderr || '')
   );
 }
 
 function hasGitMarkerInTree(startDir) {
   let cur = path.resolve(startDir);
+  let startDev = null;
+  try {
+    startDev = fs.statSync(cur, { bigint: true }).dev;
+  } catch (err) {
+    if (isAccessDeniedError(err)) {
+      return { found: false, blocked: true, markerPath: null, error: err.message };
+    }
+    return {
+      found: true,
+      blocked: false,
+      markerPath: cur,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
   for (;;) {
+    const dotGitPath = path.join(cur, '.git');
     try {
-      fs.lstatSync(path.join(cur, '.git'));
-      return { found: true, blocked: false, error: null };
+      fs.lstatSync(dotGitPath);
+      return { found: true, blocked: false, markerPath: dotGitPath, error: null };
     } catch (err) {
       if (isAccessDeniedError(err)) {
-        return { found: false, blocked: true, error: err.message };
+        return { found: false, blocked: true, markerPath: null, error: err.message };
       }
       if (err && err.code !== 'ENOENT' && err.code !== 'ENOTDIR') {
-        return { found: true, blocked: false, error: err.message };
+        return { found: true, blocked: false, markerPath: dotGitPath, error: err.message };
       }
     }
     try {
       const headSt = fs.lstatSync(path.join(cur, 'HEAD'));
       const objSt = fs.lstatSync(path.join(cur, 'objects'));
       const refSt = fs.lstatSync(path.join(cur, 'refs'));
-      if (headSt.isFile() && objSt.isDirectory() && refSt.isDirectory()) {
-        return { found: true, blocked: false, error: null };
+      if ((headSt.isFile() || headSt.isSymbolicLink()) && objSt.isDirectory() && refSt.isDirectory()) {
+        return { found: true, blocked: false, markerPath: cur, error: null };
       }
     } catch (err) {
       if (isAccessDeniedError(err)) {
-        return { found: false, blocked: true, error: err.message };
+        return { found: false, blocked: true, markerPath: null, error: err.message };
+      }
+      if (err && err.code !== 'ENOENT' && err.code !== 'ENOTDIR') {
+        return { found: true, blocked: false, markerPath: cur, error: err.message };
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    try {
+      if (fs.statSync(parent, { bigint: true }).dev !== startDev) break;
+    } catch (err) {
+      if (isAccessDeniedError(err)) {
+        return { found: false, blocked: true, markerPath: null, error: err.message };
+      }
+      if (err && err.code !== 'ENOENT' && err.code !== 'ENOTDIR') {
+        return { found: true, blocked: false, markerPath: parent, error: err.message };
+      }
+      break;
+    }
+    cur = parent;
+  }
+  return { found: false, blocked: false, markerPath: null, error: null };
+}
+
+function inspectNotGitRepoResult(dir, res) {
+  if (
+    !res ||
+    res.errorCode ||
+    res.signal ||
+    res.status !== 128 ||
+    !isNotGitParentSearchStderr(res.stderr)
+  ) {
+    return { confirmedNonGit: false, blocked: false, markerPath: null, error: null };
+  }
+  const marker = hasGitMarkerInTree(dir);
+  if (marker.blocked) {
+    return { confirmedNonGit: false, blocked: true, markerPath: null, error: marker.error };
+  }
+  if (marker.found || marker.error) {
+    return {
+      confirmedNonGit: false,
+      blocked: false,
+      markerPath: marker.markerPath,
+      error: marker.error,
+    };
+  }
+  return { confirmedNonGit: true, blocked: false, markerPath: null, error: null };
+}
+
+function findInterveningDotGitMarker(startDir, stopBeforeDir) {
+  let cur = resolveCanonicalPath(startDir);
+  const stopDir = resolveCanonicalPath(stopBeforeDir);
+  const stopKey = CASE_FOLD ? stopDir.toLowerCase() : stopDir;
+  while (isSameOrInside(cur, stopDir)) {
+    const curKey = CASE_FOLD ? cur.toLowerCase() : cur;
+    if (curKey === stopKey) break;
+    const dotGitPath = path.join(cur, '.git');
+    try {
+      fs.lstatSync(dotGitPath);
+      return { found: true, blocked: false, markerPath: dotGitPath, error: null };
+    } catch (err) {
+      if (isAccessDeniedError(err)) {
+        return { found: false, blocked: true, markerPath: null, error: err.message };
+      }
+      if (err && err.code !== 'ENOENT' && err.code !== 'ENOTDIR') {
+        return { found: true, blocked: false, markerPath: dotGitPath, error: err.message };
       }
     }
     const parent = path.dirname(cur);
     if (parent === cur) break;
     cur = parent;
   }
-  return { found: false, blocked: false, error: null };
+  return { found: false, blocked: false, markerPath: null, error: null };
 }
 
 function formatGitFailure(cmdDesc, res) {
@@ -802,11 +878,24 @@ export function detectRepoIdentity(
     env
   );
   if (!revRes.ok) {
-    if (isConfirmedNotGitRepo(revRes)) {
+    const notGit = inspectNotGitRepoResult(realRoot, revRes);
+    if (notGit.confirmedNonGit) {
       if (remoteName !== undefined) {
         throw new Error(`Remote "${remoteName}" cannot be used outside a Git repository`);
       }
       return makeNonGitIdentity(realRoot);
+    }
+    if (notGit.blocked) {
+      return makeNonGitIdentity(realRoot, {
+        gitError: `Permission denied inspecting Git repository markers: ${notGit.error}`,
+        gitBlocked: true,
+      });
+    }
+    if (notGit.markerPath || notGit.error) {
+      return makeNonGitIdentity(realRoot, {
+        gitError: `Corrupt or unreadable Git metadata at "${notGit.markerPath || realRoot}" (${notGit.error || formatGitFailure('git rev-parse', revRes)})`,
+        gitBlocked: false,
+      });
     }
     if (revRes.errorCode === 'ENOENT') {
       const marker = hasGitMarkerInTree(realRoot);
@@ -862,16 +951,19 @@ export function detectRepoIdentity(
     const topRes = gitExecRaw(realRoot, ['rev-parse', '--show-toplevel'], env);
     const gitDirRes = gitExecRaw(realRoot, ['rev-parse', '--git-dir'], env);
     const commonDirRes = gitExecRaw(realRoot, ['rev-parse', '--git-common-dir'], env);
+    const topOut = topRes.stdout.replace(/\r?\n$/, '');
+    const gitDirOut = gitDirRes.stdout.replace(/\r?\n$/, '');
+    const commonDirOut = commonDirRes.stdout.replace(/\r?\n$/, '');
     if (!insideRes.ok) recordGitFailure('git rev-parse --is-inside-work-tree', insideRes);
     if (!bareRes.ok) recordGitFailure('git rev-parse --is-bare-repository', bareRes);
-    if (!topRes.ok || !topRes.stdout.trim()) recordGitFailure('git rev-parse --show-toplevel', topRes);
-    if (!gitDirRes.ok || !gitDirRes.stdout.trim()) recordGitFailure('git rev-parse --git-dir', gitDirRes);
-    if (!commonDirRes.ok || !commonDirRes.stdout.trim()) recordGitFailure('git rev-parse --git-common-dir', commonDirRes);
+    if (!topRes.ok || !topOut) recordGitFailure('git rev-parse --show-toplevel', topRes);
+    if (!gitDirRes.ok || !gitDirOut) recordGitFailure('git rev-parse --git-dir', gitDirRes);
+    if (!commonDirRes.ok || !commonDirOut) recordGitFailure('git rev-parse --git-common-dir', commonDirRes);
     insideStr = insideRes.stdout.trim();
     bareStr = bareRes.stdout.trim();
-    rawTop = topRes.stdout.trim();
-    rawGitDir = gitDirRes.stdout.trim();
-    rawCommonDir = commonDirRes.stdout.trim();
+    rawTop = topOut;
+    rawGitDir = gitDirOut;
+    rawCommonDir = commonDirOut;
   }
 
   if (insideStr !== 'true') {
@@ -884,6 +976,19 @@ export function detectRepoIdentity(
     return makeNonGitIdentity(realRoot, { gitError: gitError ?? 'git rev-parse --show-toplevel returned empty output', gitBlocked });
   }
   const gitTop = fs.realpathSync.native(rawTop);
+  const interveningMarker = findInterveningDotGitMarker(realRoot, gitTop);
+  if (interveningMarker.blocked) {
+    return makeNonGitIdentity(realRoot, {
+      gitError: `Permission denied inspecting Git repository markers: ${interveningMarker.error}`,
+      gitBlocked: true,
+    });
+  }
+  if (interveningMarker.found || interveningMarker.error) {
+    return makeNonGitIdentity(realRoot, {
+      gitError: `Corrupt or unreadable Git metadata at "${interveningMarker.markerPath || realRoot}" (skipped during Git discovery in favor of parent repository "${gitTop}")`,
+      gitBlocked: false,
+    });
+  }
   const gitDir = rawGitDir ? path.resolve(realRoot, rawGitDir) : null;
   const gitCommonDir = rawCommonDir ? path.resolve(realRoot, rawCommonDir) : gitDir;
   const isBare = bareStr === 'true';
@@ -1204,8 +1309,9 @@ function validateExternalContainment(
     try {
       const probeDir = fs.statSync(probe).isDirectory() ? probe : path.dirname(probe);
       const probeTopRes = gitExecRaw(probeDir, ['rev-parse', '--show-toplevel'], env);
-      if (probeTopRes.ok && probeTopRes.stdout.trim()) {
-        const probeTop = resolveCanonicalPath(probeTopRes.stdout.trim());
+      const rawProbeTop = probeTopRes.stdout.replace(/\r?\n$/, '');
+      if (probeTopRes.ok && rawProbeTop) {
+        const probeTop = resolveCanonicalPath(rawProbeTop);
         if (isSameOrInside(repoIdentity.gitTop, probeTop)) {
           return {
             safe: false,
@@ -1214,33 +1320,68 @@ function validateExternalContainment(
             error: `${label} "${targetPath}" must not reside inside an enclosing parent repository (${probeTop})`,
           };
         }
-      } else if (!isConfirmedNotGitRepo(probeTopRes)) {
-        if (probeTopRes.errorCode === 'ENOENT') {
-          const marker = hasGitMarkerInTree(probeDir);
-          if (marker.blocked) {
-            return {
-              safe: false,
-              sandboxBlocked: true,
-              reason: 'sandbox_read_blocked',
-              error: `Permission denied checking enclosing repository for ${label} "${targetPath}": ${marker.error}`,
-            };
-          }
-          if (marker.found || marker.error) {
+        const probeIntervening = findInterveningDotGitMarker(probeDir, probeTop);
+        if (probeIntervening.blocked) {
+          return {
+            safe: false,
+            sandboxBlocked: true,
+            reason: 'sandbox_read_blocked',
+            error: `Permission denied checking enclosing repository for ${label} "${targetPath}": ${probeIntervening.error}`,
+          };
+        }
+        if (probeIntervening.found || probeIntervening.error) {
+          return {
+            safe: false,
+            sandboxBlocked: false,
+            reason: 'unsafe_external_dir',
+            error: `Cannot verify enclosing repository safety for ${label} "${targetPath}": corrupt or unreadable Git metadata at "${probeIntervening.markerPath || probeDir}" (skipped during Git discovery in favor of parent repository "${probeTop}")`,
+          };
+        }
+      } else {
+        const probeNotGit = inspectNotGitRepoResult(probeDir, probeTopRes);
+        if (probeNotGit.blocked) {
+          return {
+            safe: false,
+            sandboxBlocked: true,
+            reason: 'sandbox_read_blocked',
+            error: `Permission denied checking enclosing repository for ${label} "${targetPath}": ${probeNotGit.error}`,
+          };
+        }
+        if (!probeNotGit.confirmedNonGit) {
+          if (probeTopRes.errorCode === 'ENOENT') {
+            const marker = hasGitMarkerInTree(probeDir);
+            if (marker.blocked) {
+              return {
+                safe: false,
+                sandboxBlocked: true,
+                reason: 'sandbox_read_blocked',
+                error: `Permission denied checking enclosing repository for ${label} "${targetPath}": ${marker.error}`,
+              };
+            }
+            if (marker.found || marker.error) {
+              return {
+                safe: false,
+                sandboxBlocked: false,
+                reason: 'unsafe_external_dir',
+                error: `Cannot verify enclosing repository safety for ${label} "${targetPath}": Git unavailable`,
+              };
+            }
+          } else if (probeNotGit.markerPath || probeNotGit.error) {
             return {
               safe: false,
               sandboxBlocked: false,
               reason: 'unsafe_external_dir',
-              error: `Cannot verify enclosing repository safety for ${label} "${targetPath}": Git unavailable`,
+              error: `Cannot verify enclosing repository safety for ${label} "${targetPath}": corrupt or unreadable Git metadata at "${probeNotGit.markerPath || probeDir}" (${probeNotGit.error || formatGitFailure('git rev-parse --show-toplevel', probeTopRes)})`,
+            };
+          } else {
+            const isPerm = probeTopRes.errorCode === 'EACCES' || probeTopRes.errorCode === 'EPERM';
+            return {
+              safe: false,
+              sandboxBlocked: isPerm,
+              reason: isPerm ? 'sandbox_read_blocked' : 'unsafe_external_dir',
+              error: `Cannot verify enclosing repository safety for ${label} "${targetPath}": ${formatGitFailure('git rev-parse --show-toplevel', probeTopRes)}`,
             };
           }
-        } else {
-          const isPerm = probeTopRes.errorCode === 'EACCES' || probeTopRes.errorCode === 'EPERM';
-          return {
-            safe: false,
-            sandboxBlocked: isPerm,
-            reason: isPerm ? 'sandbox_read_blocked' : 'unsafe_external_dir',
-            error: `Cannot verify enclosing repository safety for ${label} "${targetPath}": ${formatGitFailure('git rev-parse --show-toplevel', probeTopRes)}`,
-          };
         }
       }
     } catch (err) {
