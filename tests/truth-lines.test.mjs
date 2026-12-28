@@ -350,7 +350,22 @@ describe('snapshot-hash.mjs', () => {
             env: isolatedEnv,
           }
         );
-        assert.notEqual(yamlProbe.status, 0, 'Expected isolated skill directory to have no access to repo node_modules');
+        assert.equal(
+          yamlProbe.error,
+          undefined,
+          `Expected yaml isolation probe to spawn cleanly: ${yamlProbe.error?.message}`
+        );
+        assert.equal(
+          yamlProbe.signal,
+          null,
+          `Expected yaml isolation probe not to terminate via signal: ${yamlProbe.signal}`
+        );
+        assert.equal(
+          yamlProbe.status,
+          1,
+          `Expected isolated skill directory to fail importing yaml with exit 1 (got ${yamlProbe.status}): ${yamlProbe.stderr}`
+        );
+        assert.match(yamlProbe.stderr, /ERR_MODULE_NOT_FOUND[\s\S]*['"]yaml['"]/);
 
         const standaloneCli = path.join(standaloneSkillDir, 'truth-lines/scripts/snapshot-hash.mjs');
         const standaloneRun = spawnSync(process.execPath, [standaloneCli, '--repo', dir], {
