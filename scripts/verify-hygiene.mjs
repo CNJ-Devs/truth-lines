@@ -74,11 +74,30 @@ const LOADABLE_MODULE_EXT_RE = /\.(?:mjs|js|cjs)$/;
 const SEMVER_RE =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 const NEUTRAL_LAYER_FORBIDDEN_RE =
-  /\b(ofidd|trust-gates|marshai|visel|codex|claude|github|gitlab|git|snapshot-hash\.mjs|resolve-state\.mjs)\b/i;
+  /\b(ofidd|trust-gates|marshai|visel|codex|claude|github|gitlab|git|snapshot-hash\.mjs|resolve-state\.mjs|SKILL\.md)\b|(?:^|[^A-Za-z0-9_])(?:\.gitignore|\.gitattributes|\.git(?=\/|[^A-Za-z0-9_]|$))|\b(?:playbooks|harness|scripts)\/[A-Za-z0-9._-]+/i;
 const HARNESS_FORBIDDEN_RE =
-  /\b(ofidd|trust-gates|marshai|visel|codex|claude|github|gitlab|snapshot-hash\.mjs|resolve-state\.mjs)\b/i;
-// Case-sensitive so normal English words like "head-of-line" do not false-positive
-const NEUTRAL_LAYER_CASE_SENSITIVE_RE = /\bHEAD\b/;
+  /\b(ofidd|trust-gates|marshai|visel|codex|claude|github|gitlab|snapshot-hash\.mjs|resolve-state\.mjs|SKILL\.md)\b|\b(?:playbooks|scripts)\/[A-Za-z0-9._-]+/i;
+const TEMPLATE_GITIGNORE_FORBIDDEN_RE =
+  /\b(ofidd|trust-gates|marshai|visel|codex|claude|github|gitlab|snapshot-hash\.mjs|resolve-state\.mjs|SKILL\.md)\b|\b(?:playbooks|harness|scripts)\/[A-Za-z0-9._-]+/i;
+// Case-sensitive VCS HEAD detector that allows neutral HTTP HEAD usage and lowercase English words
+function findVcsHeadMatch(text) {
+  const scrubbed = String(text ?? '').replace(
+    /\b(?:HTTP(?:\/\d(?:\.\d)?)?\s+HEAD|HEAD\s+(?:requests?|methods?|verbs?|endpoints?|probes?|responses?))\b/g,
+    ' '
+  );
+  return scrubbed.match(/\bHEAD\b/);
+}
+function stripTrailingUnescapedSpaces(line) {
+  let end = line.length;
+  if (end > 0 && line[end - 1] === '\r') end -= 1;
+  while (end > 0 && line[end - 1] === ' ') {
+    let bs = 0;
+    for (let i = end - 2; i >= 0 && line[i] === '\\'; i -= 1) bs += 1;
+    if (bs % 2 === 1) break;
+    end -= 1;
+  }
+  return line.slice(0, end);
+}
 const REQUIRED_SKILL_GITIGNORE_ENTRIES = Object.freeze(['*.local.*', 'prep/', 'runtime/']);
 const SKILL_WIDE_FORBIDDEN_RE =
   /\b(iplex|ipscout|ipvise|upfledge|AskUserQuestion|request_user_input_async|clock\.sleep|CLAUDE\.md)\b/i;
@@ -99,7 +118,7 @@ const ALLOWED_DAG_TARGETS = {
 function isMainScript(metaUrl) {
   if (!process.argv[1]) return false;
   try {
-    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(metaUrl));
+    return fs.realpathSync.native(process.argv[1]) === fs.realpathSync.native(fileURLToPath(metaUrl));
   } catch {
     return path.resolve(process.argv[1]) === path.resolve(fileURLToPath(metaUrl));
   }
@@ -419,12 +438,12 @@ function checkZeroExternalImports(ast, absFile, realSkillRoot, rel, errors) {
       // Enforce BOTH filesystem (CommonJS) and ESM URL containment so neither ./#/../ nor ./%2E%2E/ can escape,
       // and require the resolved relative target to exist as a loadable regular non-symlink JS/ESM file inside the skill tree.
       const fsResolvedRaw = path.resolve(path.dirname(absFile), spec);
-      const fsResolved = fs.existsSync(fsResolvedRaw) ? fs.realpathSync(fsResolvedRaw) : fsResolvedRaw;
+      const fsResolved = fs.existsSync(fsResolvedRaw) ? fs.realpathSync.native(fsResolvedRaw) : fsResolvedRaw;
       let urlResolvedRaw;
       let urlResolved;
       try {
         urlResolvedRaw = fileURLToPath(new URL(spec, pathToFileURL(absFile)));
-        urlResolved = fs.existsSync(urlResolvedRaw) ? fs.realpathSync(urlResolvedRaw) : urlResolvedRaw;
+        urlResolved = fs.existsSync(urlResolvedRaw) ? fs.realpathSync.native(urlResolvedRaw) : urlResolvedRaw;
       } catch {
         errors.push(`${rel}: malformed relative import specifier (${JSON.stringify(spec)})`);
         continue;
@@ -550,6 +569,77 @@ function getSharedBareGitDir() {
     }
   });
   return sharedBareGitDir;
+}
+
+let sharedEmptyWorktreeDir = null;
+function getSharedEmptyWorktreeDir() {
+  if (sharedEmptyWorktreeDir && fs.existsSync(sharedEmptyWorktreeDir)) return sharedEmptyWorktreeDir;
+  sharedEmptyWorktreeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tl-wt-'));
+  process.once('exit', () => {
+    if (sharedEmptyWorktreeDir) {
+      fs.rmSync(sharedEmptyWorktreeDir, { recursive: true, force: true });
+      sharedEmptyWorktreeDir = null;
+    }
+  });
+  return sharedEmptyWorktreeDir;
+}
+
+const verifiedTemplateGitignoreCache = new Map();
+const MAX_TPL_GI_CACHE_ENTRIES = 256;
+
+function verifyTemplateGitignoreEffective(tplGiAbs, tplGiRel, giRaw, errors) {
+  const key = crypto.createHash('sha256').update(giRaw).digest('hex');
+  const cached = verifiedTemplateGitignoreCache.get(key);
+  if (cached) {
+    for (const msg of cached) errors.push(`${tplGiRel}: ${msg}`);
+    return;
+  }
+  const mustIgnoreProbes = ['./prep/probe.md', './runtime/probe.log', './foo.local.md', './sub/bar.local.json'];
+  const mustNotIgnoreProbes = ['./.gitignore', './rules.md', './extra-rules.md'];
+  const allProbes = [...mustIgnoreProbes, ...mustNotIgnoreProbes];
+  const emptyWt = getSharedEmptyWorktreeDir();
+  const run = spawnSync(
+    'git',
+    [
+      '--git-dir',
+      getSharedBareGitDir(),
+      '--work-tree',
+      emptyWt,
+      '-c',
+      `core.excludesFile=${tplGiAbs}`,
+      'check-ignore',
+      '--no-index',
+      '-z',
+      '--stdin',
+    ],
+    {
+      cwd: emptyWt,
+      input: `${allProbes.join('\0')}\0`,
+      encoding: 'utf8',
+      env: buildSanitizedGitEnv(),
+    }
+  );
+  if (run.error || run.signal || (run.status !== 0 && run.status !== 1)) {
+    errors.push(
+      `${tplGiRel}: failed to evaluate effective Git ignore behavior (${run.stderr?.trim() || run.error?.message || run.signal || run.status})`
+    );
+    return;
+  }
+  const ignored = new Set(run.stdout.split('\0').filter(Boolean));
+  const localErrors = [];
+  for (const p of mustIgnoreProbes) {
+    if (!ignored.has(p)) {
+      localErrors.push(`must effectively ignore ${p.slice(2)}`);
+    }
+  }
+  for (const p of mustNotIgnoreProbes) {
+    if (ignored.has(p)) {
+      localErrors.push(`must not ignore persistent file ${p.slice(2)}`);
+    }
+  }
+  if (verifiedTemplateGitignoreCache.size >= MAX_TPL_GI_CACHE_ENTRIES) verifiedTemplateGitignoreCache.clear();
+  verifiedTemplateGitignoreCache.set(key, localErrors);
+  for (const msg of localErrors) errors.push(`${tplGiRel}: ${msg}`);
 }
 
 function parseMarkdownPure(mdBody) {
@@ -699,8 +789,8 @@ function verifyEffectiveGitignore(root, skillFiles, errors) {
     encoding: 'utf8',
     env: buildSanitizedGitEnv(),
   });
-  if (run.status !== 0 && run.status !== 1) {
-    errors.push(`Failed to evaluate .gitignore with git check-ignore: ${run.stderr?.trim() || run.error?.message}`);
+  if (run.error || run.signal || (run.status !== 0 && run.status !== 1)) {
+    errors.push(`Failed to evaluate .gitignore with git check-ignore: ${run.stderr?.trim() || run.error?.message || run.signal}`);
     return;
   }
   const ignored = new Set(run.stdout.split('\0').filter(Boolean));
@@ -763,11 +853,11 @@ export function verifyRepo(repoRoot) {
   ].filter(f => /\.(m?js)$/.test(f));
 
   const PRIVACY_SCAN_SKIP_JS = new Set(['scripts/verify-hygiene.mjs', 'tests/truth-lines.test.mjs']);
-  const skillScriptSet = new Set(skillScripts.map(f => fs.realpathSync(f)));
+  const skillScriptSet = new Set(skillScripts.map(f => fs.realpathSync.native(f)));
   for (const f of jsFiles) {
     const rel = path.relative(root, f).replace(/\\/g, '/');
     const raw = fs.readFileSync(f, 'utf8');
-    const isSkillScript = skillRootValid && skillScriptSet.has(fs.realpathSync(f));
+    const isSkillScript = skillRootValid && skillScriptSet.has(fs.realpathSync.native(f));
     const checkPrivacy = !PRIVACY_SCAN_SKIP_JS.has(rel);
     if (checkPrivacy) {
       checkPrivacyLeaks(rel, raw, errors);
@@ -1195,11 +1285,15 @@ export function verifyRepo(repoRoot) {
         errors.push(`${tplGiRel}:1: UTF-8 BOM (\\uFEFF) is not allowed`);
       }
       checkPrivacyLeaks(tplGiRel, giRaw, errors);
+      const giNeutralMatch = giRaw.match(TEMPLATE_GITIGNORE_FORBIDDEN_RE) || findVcsHeadMatch(giRaw);
+      if (giNeutralMatch) {
+        errors.push(`${tplGiRel}: violates tool/host neutrality in templates/ (found ${JSON.stringify(giNeutralMatch[0])})`);
+      }
       const giLines = giRaw
         .replace(/^\uFEFF/, '')
-        .split(/\r?\n/)
-        .map(l => l.trim())
-        .filter(l => l && !l.startsWith('#'));
+        .split('\n')
+        .map(stripTrailingUnescapedSpaces)
+        .filter(l => l.length > 0 && !l.startsWith('#'));
       const missingEntries = REQUIRED_SKILL_GITIGNORE_ENTRIES.filter(req => !giLines.includes(req));
       const negatedEntries = giLines.filter(l => l.startsWith('!'));
       if (missingEntries.length > 0 || negatedEntries.length > 0) {
@@ -1207,6 +1301,7 @@ export function verifyRepo(repoRoot) {
           `${tplGiRel}: missing or negated required entries (${[...missingEntries, ...negatedEntries].join(', ')})`
         );
       }
+      verifyTemplateGitignoreEffective(tplGiAbs, tplGiRel, giRaw, errors);
     }
   }
 
@@ -1221,11 +1316,11 @@ export function verifyRepo(repoRoot) {
     ...skillFiles.filter(f => f.endsWith('.md')),
   ].filter(f => fs.existsSync(f));
 
-  const realSkillMd = fs.existsSync(skillMd) ? fs.realpathSync(skillMd) : null;
+  const realSkillMd = fs.existsSync(skillMd) ? fs.realpathSync.native(skillMd) : null;
   const scanCache = new Map();
 
   function scanMd(abs) {
-    const realAbs = fs.realpathSync(abs);
+    const realAbs = fs.realpathSync.native(abs);
     if (scanCache.has(realAbs)) return scanCache.get(realAbs);
     const rel = path.relative(root, abs).replace(/\\/g, '/');
     const raw = fs.readFileSync(abs, 'utf8');
@@ -1279,7 +1374,7 @@ export function verifyRepo(repoRoot) {
   for (const abs of mdFiles) {
     const rel = path.relative(root, abs).replace(/\\/g, '/');
     const info = scanMd(abs);
-    const realAbs = fs.realpathSync(abs);
+    const realAbs = fs.realpathSync.native(abs);
     const inSkill = skillRootValid && realAbs.startsWith(realSkillRoot + path.sep);
     const relFromSkill = inSkill ? path.relative(realSkillRoot, realAbs).replace(/\\/g, '/') : null;
     const srcLayer = relFromSkill ? classifySkillLayer(relFromSkill) : null;
@@ -1305,10 +1400,10 @@ export function verifyRepo(repoRoot) {
     // harness/ is strictly vendor/host/framework-neutral (allowing Git worktree/.gitignore contracts).
     if (srcLayer === 'references' || srcLayer === 'harness' || srcLayer === 'templates') {
       const forbiddenRe = srcLayer === 'harness' ? HARNESS_FORBIDDEN_RE : NEUTRAL_LAYER_FORBIDDEN_RE;
-      let neutralMatch = info.raw.match(forbiddenRe) || info.raw.match(NEUTRAL_LAYER_CASE_SENSITIVE_RE);
+      let neutralMatch = info.raw.match(forbiddenRe) || findVcsHeadMatch(info.raw);
       if (!neutralMatch) {
         for (const text of info.decodedTexts) {
-          neutralMatch = text.match(forbiddenRe) || text.match(NEUTRAL_LAYER_CASE_SENSITIVE_RE);
+          neutralMatch = text.match(forbiddenRe) || findVcsHeadMatch(text);
           if (neutralMatch) break;
         }
       }
@@ -1344,7 +1439,7 @@ export function verifyRepo(repoRoot) {
         errors.push(`${rel}:${lineNo}: broken link ${rawHref}`);
         continue;
       }
-      const realTarget = fs.realpathSync(target);
+      const realTarget = fs.realpathSync.native(target);
       const targetStat = fs.statSync(realTarget);
       if (filePart && realTarget !== root && !realTarget.startsWith(root + path.sep)) {
         if (inSkill) dagViolations += 1;

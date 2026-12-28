@@ -9,7 +9,7 @@ Recheck when: Updating epistemic rules, finding-evaluation axes, common assessme
 ## 1. Core Epistemic Rules
 
 - **Verify against primary sources first**: Read the real implementation, types, runtime validators, schemas, callers, tests, and relevant version-control history across files. Never rely on a snippet, a reviewer's paraphrase, an old design note, or an outdated phase label.
-- **Separate the concern from its explanation**: Disproving the reviewer's stated root cause does **not** automatically disprove an underlying real bug — verify whether a real failure still exists via another path. Conversely, a scary hypothetical hazard requires a reachable trigger and observable harm under the stated threat model.
+- **Separate the concern from its explanation**: Disproving the reviewer's stated root cause does **not** automatically disprove an underlying real bug — verify whether a real failure still exists via another path. Conversely, mechanical reproduction via synthetic fault injection, out-of-boundary internal state tampering, or premise-violating constructs does not establish a blocking defect on its own — check whether the same underlying flaw is reachable through realistic inputs within the declared trust boundary (see [White-Box Review §2](whitebox-review.md#2-multi-round-convergence-discipline)) before accepting or declining.
 - **Anti-sycophancy**: Never change working code, add speculative defensive guards, or bend an agreed design merely to turn a reviewer green. A passing test or a reviewer's assertion never authorizes scope expansion.
 
 ## 2. Four-Axis Pre-Repair Assessment

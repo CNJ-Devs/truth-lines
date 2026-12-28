@@ -1,20 +1,16 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it, mock } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { fromMarkdown } from 'mdast-util-from-markdown';
-import { gfmFromMarkdown } from 'mdast-util-gfm';
-import { gfm } from 'micromark-extension-gfm';
-
 import checkRollback from '../.ofidd/scripts/rollback-check.mjs';
 import {
   deriveRepoKey,
   deriveWorktreeKey,
-  extractMarkdownRelativeLinks,
   normalizeRepoId,
   resolveExternalPaths,
   resolveState,
@@ -262,6 +258,23 @@ describe('snapshot-hash.mjs', () => {
       assert.notEqual(committedAgainstBase.snapshot_hash, stagedAgainstBase.snapshot_hash);
       assert.equal(committedAgainstBase.base_commit, baseSha);
       assert.notEqual(committedAgainstBase.head_commit, baseSha);
+
+      // Case-variant --repo root & subdirectory paths must canonicalize via realpathSync.native on case-insensitive filesystems
+      const upperRepo = path.join(path.dirname(dir), path.basename(dir).toUpperCase());
+      const upperSub = path.join(dir, 'NESTED');
+      if (fs.existsSync(upperRepo) && fs.realpathSync.native(upperRepo) === fs.realpathSync.native(dir)) {
+        const lowerRootSnap = computeSnapshotHash({ repo: dir, base: baseSha });
+        const upperRootSnap = computeSnapshotHash({ repo: upperRepo, base: baseSha });
+        assert.equal(upperRootSnap.repo, lowerRootSnap.repo);
+        assert.equal(upperRootSnap.scope_prefix, '');
+        assert.equal(upperRootSnap.snapshot_hash, lowerRootSnap.snapshot_hash);
+
+        const lowerSubSnap = computeSnapshotHash({ repo: path.join(dir, 'nested'), base: baseSha });
+        const upperSubSnap = computeSnapshotHash({ repo: upperSub, base: baseSha });
+        assert.equal(upperSubSnap.repo, lowerSubSnap.repo);
+        assert.equal(upperSubSnap.scope_prefix, 'nested');
+        assert.equal(upperSubSnap.snapshot_hash, lowerSubSnap.snapshot_hash);
+      }
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -1377,6 +1390,35 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
         }),
       });
       assert.equal(cleanEnvRun.status, 0, cleanEnvRun.stderr);
+
+      // 12. truth-lines.gitignore template whitespace semantics, effective ignore coverage, and expanded neutrality rules (W03 + W04)
+      {
+        const tplGiW03 = path.join(dir, 'skills/truth-lines/assets/templates/truth-lines.gitignore');
+        const origTplGiW03 = fs.readFileSync(tplGiW03, 'utf8');
+        // Leading spaces before prep/ must fail (significant in Git patterns)
+        fs.writeFileSync(tplGiW03, '*.local.*\n  prep/\nruntime/\n', 'utf8');
+        assert.equal(verifyRepo(dir).ok, false);
+        // Overbroad wildcard '*' ignoring persistent .gitignore / rules.md must fail effective check
+        fs.writeFileSync(tplGiW03, '*.local.*\nprep/\nruntime/\n*\n', 'utf8');
+        assert.ok(verifyRepo(dir).errors.some(e => e.includes('must not ignore persistent file')));
+        // Vendor mention in truth-lines.gitignore comment must fail neutrality
+        fs.writeFileSync(tplGiW03, `# Managed by Claude\n${origTplGiW03}`, 'utf8');
+        assert.ok(verifyRepo(dir).errors.some(e => e.includes('violates tool/host neutrality')));
+        fs.writeFileSync(tplGiW03, origTplGiW03, 'utf8');
+
+        // Neutrality in references/: plain upward layer refs and .gitignore/.gitattributes must fail; HTTP HEAD must pass while VCS HEAD fails
+        const refBasis = path.join(dir, 'skills/truth-lines/references/basis-practice.md');
+        const origRefBasis = fs.readFileSync(refBasis, 'utf8');
+        fs.writeFileSync(refBasis, `${origRefBasis}\nSee harness/workspace-state.md and playbooks/align.md.\n`, 'utf8');
+        assert.ok(verifyRepo(dir).errors.some(e => e.includes('violates tool/host neutrality')));
+        fs.writeFileSync(refBasis, `${origRefBasis}\nUpdate .gitignore and .gitattributes carefully.\n`, 'utf8');
+        assert.ok(verifyRepo(dir).errors.some(e => e.includes('violates tool/host neutrality')));
+        fs.writeFileSync(refBasis, `${origRefBasis}\nCompare changes against HEAD before shipping.\n`, 'utf8');
+        assert.ok(verifyRepo(dir).errors.some(e => e.includes('violates tool/host neutrality')));
+        fs.writeFileSync(refBasis, `${origRefBasis}\nUse HEAD requests and HTTP HEAD to probe resource existence.\n`, 'utf8');
+        assert.equal(verifyRepo(dir).ok, true, verifyRepo(dir).errors.join('; '));
+        fs.writeFileSync(refBasis, origRefBasis, 'utf8');
+      }
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -1481,13 +1523,17 @@ describe('resolve-state.mjs (unified <state-root>, external zero-footprint, rule
     assert.equal(normalizeRepoId('https://github.com/org/../evil.git'), null);
     assert.equal(normalizeRepoId('local:/var/repos/../evil'), null);
 
-    const k1 = deriveRepoKey('github.com/cnj-devs/truth-lines');
-    const k2 = deriveRepoKey('github.com/cnj-devs/truth-lines');
-    assert.equal(k1, k2);
-    assert.match(k1, /^github-com-cnj-devs-truth-lines-[0-9a-f]{12}$/);
+    // Independent SHA-256 + exact OFIDD parity vectors (W02)
+    const repoIdVec = 'github.com/cnj-devs/truth-lines';
+    const expectedRepoDigest = crypto.createHash('sha256').update(repoIdVec, 'utf8').digest('hex').slice(0, 12);
+    const k1 = deriveRepoKey(repoIdVec);
+    assert.equal(k1, `github-com-cnj-devs-truth-lines-${expectedRepoDigest}`);
+    assert.equal(k1, 'github-com-cnj-devs-truth-lines-c91c2e914c78');
 
-    const wtKey = deriveWorktreeKey('/work/wt-feature-a');
-    assert.match(wtKey, /^wt-feature-a-[0-9a-f]{12}$/);
+    const wtPathVec = '/work/wt-feature-a';
+    const expectedWtDigest = crypto.createHash('sha256').update(wtPathVec, 'utf8').digest('hex').slice(0, 12);
+    const wtKey = deriveWorktreeKey(wtPathVec);
+    assert.equal(wtKey, `wt-feature-a-${expectedWtDigest}`);
 
     const extPrimary = resolveExternalPaths({
       repoId: 'github.com/cnj-devs/truth-lines',
@@ -1510,60 +1556,9 @@ describe('resolve-state.mjs (unified <state-root>, external zero-footprint, rule
     assert.equal(extLinked.externalDir, path.resolve('/opt/xdg/truth-lines/projects', k1));
     assert.equal(extLinked.prepDir, path.join(extLinked.externalDir, 'worktrees', wtKey, 'prep'));
     assert.equal(extLinked.runtimeDir, path.join(extLinked.externalDir, 'worktrees', wtKey, 'runtime'));
-
-    // Differential test: zero-dep extractMarkdownRelativeLinks must match mdast (GFM) on tricky CommonMark cases
-    const extractMdastRelativeTargets = md => {
-      const tree = fromMarkdown(md, { extensions: [gfm()], mdastExtensions: [gfmFromMarkdown()] });
-      const targets = [];
-      const stack = [tree];
-      while (stack.length > 0) {
-        const node = stack.pop();
-        if ((node.type === 'link' || node.type === 'image' || node.type === 'definition') && node.url) {
-          const u = node.url.trim();
-          if (u && !u.startsWith('#') && !/^(?:https?:\/\/|mailto:)/i.test(u)) {
-            const fp = decodeURIComponent(u.split('#', 1)[0].split('?', 1)[0]);
-            if (fp) targets.push(fp);
-          }
-        }
-        if (Array.isArray(node.children)) {
-          for (let i = node.children.length - 1; i >= 0; i -= 1) stack.push(node.children[i]);
-        }
-      }
-      return targets.sort();
-    };
-    for (const [label, md] of [
-      [
-        'fences, multi-backtick spans, nested brackets, ref defs, escapes',
-        [
-          '```md',
-          '[ignored](ignored-fence.md)',
-          '```',
-          'Inline ``[ignored](ignored-code.md)`` and [nested [label]](sub/a.md#sec) and \\[escaped](nope.md).',
-          '[ref]: sub/b.md "title"',
-          '[ext](https://example.com/x)',
-        ].join('\n'),
-      ],
-      ['triple-backtick inline span is not a fence', '```x``` see [bad](../../outside.md)\n\nSee [more](untracked.md)\n'],
-      ['inline titles with < and ( chars', '[Rule1](a.md "if a < b") and [Rule2](b.md "(note")\n'],
-      [
-        'non-def prose lines with colons',
-        '[Note]: Keep tests deterministic.\n\n[TODO]: see [rules](extra.md)\n\n[Note]:\nAlways check [real](real.md)\n',
-      ],
-      ['multiline link destination', 'See [Tech Plan](\n  design.md\n).\n'],
-      ['multiline inline code span', 'This is `multiline\n[fake](sample.md)\ncode` and [ok](real.md).\n'],
-      ['blockquoted fenced code block', '> ```md\n> [fake](sample.md)\n> ```\n\nSee [ok](real.md).\n'],
-      ['nested image inside link', '[![img](icon.png)](guide.md)\n'],
-      ['indented code block vs list item', '    [indented-code](fake.md)\n\n- List item with [real](list.md)\n'],
-    ]) {
-      const got = extractMarkdownRelativeLinks(md);
-      assert.deepEqual(got.errors, [], `Unexpected errors for ${label}: ${got.errors.join('; ')}`);
-      const gotTargets = got.links.map(l => l.target).sort();
-      const expectedTargets = extractMdastRelativeTargets(md);
-      assert.deepEqual(gotTargets, expectedTargets, `mdast differential mismatch for ${label}`);
-    }
   });
 
-  it('validates in-repo zero-config, tracked rules.md + transitive links, inputs_hash verification, and fail-closed checks', () => {
+  it('validates in-repo zero-config, tracked rules.md + repeatable --rule-doc, inputs_hash verification, and fail-closed checks', () => {
     const base = makePersistDir('.tl-inrepo-');
     const repo = path.join(base, 'repo');
     const home = path.join(base, 'home');
@@ -1598,46 +1593,76 @@ describe('resolve-state.mjs (unified <state-root>, external zero-footprint, rule
     fs.writeFileSync(path.join(repo, '.truth-lines/rules.md'), '# Rules\nSee [extra](../docs/extra.md).\n', 'utf8');
     fs.mkdirSync(path.join(repo, 'docs'), { recursive: true });
     fs.writeFileSync(path.join(repo, 'docs/extra.md'), '# Extra Rules\n', 'utf8');
+    fs.writeFileSync(path.join(repo, 'docs/policy.md'), '# Policy v1\n', 'utf8');
     const untrackedRules = resolveState({ repoDir: repo, env, homeDir: home });
     assert.equal(untrackedRules.state, 'broken');
     assert.ok(untrackedRules.reasons.some(r => r.includes('must be Git-tracked')));
 
-    // 4. Stage rules.md without staging linked docs/extra.md -> MUST fail closed on untracked linked doc
+    // 4. Stage rules.md without staging explicit --rule-doc docs/extra.md -> MUST fail closed on untracked split rule doc
     runGit(repo, ['add', '.truth-lines/.gitignore', '.truth-lines/rules.md']);
-    const untrackedLink = resolveState({ repoDir: repo, env, homeDir: home });
-    assert.equal(untrackedLink.state, 'broken');
-    assert.ok(untrackedLink.reasons.some(r => r.includes('docs/extra.md must be Git-tracked')));
+    const untrackedRuleDoc = resolveState({ repoDir: repo, ruleDocs: ['docs/extra.md'], env, homeDir: home });
+    assert.equal(untrackedRuleDoc.state, 'broken');
+    assert.ok(untrackedRuleDoc.reasons.some(r => r.includes('docs/extra.md must be Git-tracked')));
 
-    // 5. Stage linked doc -> ready, deterministic inputs_hash, CLI --verify-inputs-hash passes (0) and catches mutation (2)
-    runGit(repo, ['add', 'docs/extra.md']);
+    // 5. Stage split rule docs -> ready, repeatable CLI --rule-doc binds all docs deterministically, and catches mutation (exit 2)
+    runGit(repo, ['add', 'docs/extra.md', 'docs/policy.md']);
     runGit(repo, ['commit', '-q', '-m', 'add truth-lines rules']);
-    const valid = resolveState({ repoDir: repo, env, homeDir: home });
+    const valid = resolveState({ repoDir: repo, ruleDocs: ['docs/extra.md', 'docs/policy.md'], env, homeDir: home });
     assert.equal(valid.state, 'ready', valid.reasons.join('; '));
     assert.equal(valid.rules.status, 'valid');
     assert.deepEqual(
       valid.rules.files.map(f => f.path),
-      ['.truth-lines/rules.md', 'docs/extra.md']
+      ['.truth-lines/rules.md', 'docs/extra.md', 'docs/policy.md']
     );
     assert.notEqual(valid.inputs_hash, zeroCfg.inputs_hash);
 
     const cliMatch = spawnSync(
       process.execPath,
-      [RESOLVE_STATE_CLI, '--repo', repo, '--verify-inputs-hash', valid.inputs_hash],
+      [
+        RESOLVE_STATE_CLI,
+        '--repo',
+        repo,
+        '--rule-doc',
+        'docs/extra.md',
+        '--rule-doc',
+        'docs/policy.md',
+        '--verify-inputs-hash',
+        valid.inputs_hash,
+      ],
       { encoding: 'utf8', env }
     );
     assert.equal(cliMatch.status, 0, cliMatch.stderr || cliMatch.stdout);
     assert.equal(JSON.parse(cliMatch.stdout).matched, true);
 
-    // Mutating linked rule doc invalidates inputs_hash -> exit 2
+    // Mutating bound split rule doc invalidates inputs_hash -> exit 2
     fs.writeFileSync(path.join(repo, 'docs/extra.md'), '# Extra Rules v2\n', 'utf8');
     const cliChanged = spawnSync(
       process.execPath,
-      [RESOLVE_STATE_CLI, '--repo', repo, '--verify-inputs-hash', valid.inputs_hash],
+      [
+        RESOLVE_STATE_CLI,
+        '--repo',
+        repo,
+        '--rule-doc',
+        'docs/extra.md',
+        '--rule-doc',
+        'docs/policy.md',
+        '--verify-inputs-hash',
+        valid.inputs_hash,
+      ],
       { encoding: 'utf8', env }
     );
     assert.equal(cliChanged.status, 2);
     assert.equal(JSON.parse(cliChanged.stdout).error, 'inputs_changed');
     fs.writeFileSync(path.join(repo, 'docs/extra.md'), '# Extra Rules\n', 'utf8');
+
+    // Duplicate --rule-doc targeting rules.md itself deduplicates cleanly; missing --rule-doc fails closed
+    const dedupRules = resolveState({ repoDir: repo, ruleDocs: ['.truth-lines/rules.md', 'docs/extra.md', 'docs/extra.md'], env, homeDir: home });
+    assert.equal(dedupRules.state, 'ready', dedupRules.reasons.join('; '));
+    assert.deepEqual(
+      dedupRules.rules.files.map(f => f.path),
+      ['.truth-lines/rules.md', 'docs/extra.md']
+    );
+    assert.equal(resolveState({ repoDir: repo, ruleDocs: ['docs/missing.md'], env, homeDir: home }).state, 'broken');
 
     // 6. Force-tracked rules.md matched by root .gitignore MUST fail closed; arbitrary negation in .truth-lines/.gitignore fails closed
     fs.writeFileSync(path.join(repo, '.gitignore'), '.truth-lines/rules.md\n', 'utf8');
@@ -1662,33 +1687,108 @@ describe('resolve-state.mjs (unified <state-root>, external zero-footprint, rule
     runGit(repo, ['commit', '-q', '-m', 'add glob/dir tracking fixtures']);
     // Untracked glob-like filename `docs/rule[1].md` must fail closed (NOT match tracked `docs/rule1.md`)
     fs.writeFileSync(path.join(repo, 'docs/rule[1].md'), '# Untracked glob name\n', 'utf8');
-    fs.writeFileSync(path.join(repo, '.truth-lines/rules.md'), '# Rules\nSee [g](../docs/rule[1].md).\n', 'utf8');
-    const globUntracked = resolveState({ repoDir: repo, env, homeDir: home });
+    const globUntracked = resolveState({ repoDir: repo, ruleDocs: ['docs/rule[1].md'], env, homeDir: home });
     assert.equal(globUntracked.state, 'broken');
     assert.ok(globUntracked.reasons.some(r => r.includes('must be Git-tracked')));
     // Tracking `docs/rule[1].md` makes it pass cleanly (literal pathspec)
     runGit(repo, ['add', 'docs/rule[1].md']);
-    const globTracked = resolveState({ repoDir: repo, env, homeDir: home });
+    const globTracked = resolveState({ repoDir: repo, ruleDocs: ['docs/rule[1].md'], env, homeDir: home });
     assert.equal(globTracked.state, 'ready', globTracked.reasons.join('; '));
     // Replacing tracked directory `docs/sub` with an untracked regular file must fail closed
     fs.rmSync(path.join(repo, 'docs/sub'), { recursive: true, force: true });
     fs.writeFileSync(path.join(repo, 'docs/sub'), '# Untracked file replacing tracked dir\n', 'utf8');
-    fs.writeFileSync(path.join(repo, '.truth-lines/rules.md'), '# Rules\nSee [d](../docs/sub).\n', 'utf8');
-    const dirReplaced = resolveState({ repoDir: repo, env, homeDir: home });
+    const dirReplaced = resolveState({ repoDir: repo, ruleDocs: ['docs/sub'], env, homeDir: home });
     assert.equal(dirReplaced.state, 'broken');
     assert.ok(dirReplaced.reasons.some(r => r.includes('must be Git-tracked')));
     fs.unlinkSync(path.join(repo, 'docs/sub'));
     runGit(repo, ['checkout', '--', 'docs/sub']);
-    fs.writeFileSync(path.join(repo, '.truth-lines/rules.md'), '# Rules\nSee [extra](../docs/extra.md).\n', 'utf8');
 
-    // 7. Link colliding with .truth-lines/.gitignore or escaping repo fails closed
-    fs.writeFileSync(path.join(repo, '.truth-lines/rules.md'), '# Rules\nSee [gi](.gitignore).\n', 'utf8');
-    assert.equal(resolveState({ repoDir: repo, env, homeDir: home }).state, 'broken');
-    fs.writeFileSync(path.join(repo, '.truth-lines/rules.md'), '# Rules\nSee [esc](../../outside.md).\n', 'utf8');
-    assert.equal(resolveState({ repoDir: repo, env, homeDir: home }).state, 'broken');
+    // 7. --rule-doc colliding with .truth-lines/.gitignore, escaping repo, or targeting .git/ fails closed
+    assert.equal(resolveState({ repoDir: repo, ruleDocs: ['.truth-lines/.gitignore'], env, homeDir: home }).state, 'broken');
+    assert.equal(resolveState({ repoDir: repo, ruleDocs: ['../outside.md'], env, homeDir: home }).state, 'broken');
+    assert.equal(resolveState({ repoDir: repo, ruleDocs: ['.git/HEAD'], env, homeDir: home }).state, 'broken');
 
-    // 8. Symlinked rules.md fails closed
+    // 7b. Force-tracked rule whose path starts with ':' (Git pathspec magic) must still fail closed when ignored (B04)
     if (process.platform !== 'win32') {
+      fs.writeFileSync(path.join(repo, ':foo.md'), '# Colon rule\n', 'utf8');
+      fs.writeFileSync(path.join(repo, '.gitignore'), '/:foo.md\n', 'utf8');
+      runGit(repo, ['add', '-f', '--', './:foo.md']);
+      const colonIgnored = resolveState({ repoDir: repo, ruleDocs: [':foo.md'], env, homeDir: home });
+      assert.equal(colonIgnored.state, 'broken');
+      assert.ok(colonIgnored.reasons.some(r => r.includes('must not be matched by .gitignore')));
+      runGit(repo, ['rm', '-f', '-q', '--', './:foo.md']);
+      fs.unlinkSync(path.join(repo, '.gitignore'));
+    }
+
+    // 7c. Untracked .truth-lines/.gitignore, force-tracked runtime/prep/local files, leading-space ignore, absent rules.md + explicit --rule-doc (R9-4 + B09)
+    fs.mkdirSync(path.join(repo, '.truth-lines/runtime'), { recursive: true });
+    fs.writeFileSync(path.join(repo, '.truth-lines/runtime/reviewer.log'), 'scratch\n', 'utf8');
+    runGit(repo, ['add', '-f', '.truth-lines/runtime/reviewer.log']);
+    const trackedRuntime = resolveState({ repoDir: repo, env, homeDir: home });
+    assert.equal(trackedRuntime.state, 'broken');
+    assert.ok(trackedRuntime.reasons.some(r => r.includes('must not be Git-tracked')));
+    runGit(repo, ['rm', '-f', '-q', '--cached', '.truth-lines/runtime/reviewer.log']);
+    fs.rmSync(path.join(repo, '.truth-lines/runtime'), { recursive: true, force: true });
+
+    // Untracked .truth-lines/.gitignore must fail closed
+    runGit(repo, ['rm', '-q', '--cached', '.truth-lines/.gitignore']);
+    const untrackedGi = resolveState({ repoDir: repo, env, homeDir: home });
+    assert.equal(untrackedGi.state, 'broken');
+    assert.ok(untrackedGi.reasons.some(r => r.includes('.truth-lines/.gitignore must be Git-tracked')));
+    runGit(repo, ['add', '.truth-lines/.gitignore']);
+
+    // Ignoring .truth-lines/rules.md fails closed even when rules.md is absent on disk; absent rules.md + explicit --rule-doc keeps checkedAbsentPaths
+    runGit(repo, ['rm', '-f', '-q', '.truth-lines/rules.md']);
+    const explicitWithoutDefault = resolveState({ repoDir: repo, ruleDocs: ['docs/extra.md'], env, homeDir: home });
+    assert.equal(explicitWithoutDefault.state, 'ready', explicitWithoutDefault.reasons.join('; '));
+    assert.deepEqual(explicitWithoutDefault.rules.checkedAbsentPaths, ['.truth-lines/rules.md']);
+    assert.deepEqual(
+      explicitWithoutDefault.rules.files.map(f => f.path),
+      ['docs/extra.md']
+    );
+
+    fs.writeFileSync(path.join(repo, '.gitignore'), '.truth-lines/rules.md\n', 'utf8');
+    const absentRulesIgnored = resolveState({ repoDir: repo, env, homeDir: home });
+    assert.equal(absentRulesIgnored.state, 'broken');
+    assert.ok(absentRulesIgnored.reasons.some(r => r.includes('ignore tracked file .truth-lines/rules.md')));
+    fs.unlinkSync(path.join(repo, '.gitignore'));
+
+    fs.writeFileSync(giPath, '*.local.*\n  prep/\nruntime/\n', 'utf8');
+    const leadingSpaceGi = resolveState({ repoDir: repo, env, homeDir: home });
+    assert.equal(leadingSpaceGi.state, 'broken');
+    fs.writeFileSync(giPath, origGiContent, 'utf8');
+    runGit(repo, ['checkout', 'HEAD', '--', '.truth-lines/rules.md']);
+
+    // 7d. Git execution failures (PATH=/nonexistent inside Git checkout or signaled git) must fail closed (B03)
+    const noGitEnv = makeNonVolEnv({ HOME: home, XDG_CONFIG_HOME: home, PATH: '/nonexistent' });
+    const gitMissingRes = resolveState({ repoDir: repo, env: noGitEnv, homeDir: home });
+    assert.equal(gitMissingRes.state, 'broken');
+    assert.equal(gitMissingRes.inputs_hash, null);
+    assert.ok(gitMissingRes.reasons.some(r => r.includes('Git executable unavailable')));
+
+    if (process.platform !== 'win32') {
+      const fakeBin = path.join(base, 'fake-git-bin');
+      fs.mkdirSync(fakeBin, { recursive: true });
+      const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+      const fakeGitPath = path.join(fakeBin, 'git');
+      fs.writeFileSync(
+        fakeGitPath,
+        `#!/bin/sh\nfor a in "$@"; do\n  if [ "$a" = "check-ignore" ]; then kill -9 $$; fi\ndone\nexec "${realGit}" "$@"\n`,
+        { mode: 0o755 }
+      );
+      const sigEnv = makeNonVolEnv({ HOME: home, XDG_CONFIG_HOME: home, PATH: `${fakeBin}:${process.env.PATH || ''}` });
+      const sigRes = resolveState({ repoDir: repo, env: sigEnv, homeDir: home });
+      assert.equal(sigRes.state, 'broken');
+      assert.ok(sigRes.reasons.some(r => r.includes('signal')));
+    }
+
+    // 8. Symlinked rules.md and symlinked --rule-doc fail closed
+    if (process.platform !== 'win32') {
+      const symDoc = path.join(repo, 'docs/sym-extra.md');
+      fs.symlinkSync(path.join(repo, 'docs/extra.md'), symDoc);
+      assert.equal(resolveState({ repoDir: repo, ruleDocs: ['docs/sym-extra.md'], env, homeDir: home }).state, 'broken');
+      fs.unlinkSync(symDoc);
+
       fs.unlinkSync(path.join(repo, '.truth-lines/rules.md'));
       fs.symlinkSync(path.join(repo, 'docs/extra.md'), path.join(repo, '.truth-lines/rules.md'));
       const symRules = resolveState({ repoDir: repo, env, homeDir: home });
@@ -1731,13 +1831,13 @@ describe('resolve-state.mjs (unified <state-root>, external zero-footprint, rule
     assert.ok(linkedInit.paths.prepDir.includes(`${path.sep}worktrees${path.sep}`));
     assert.notEqual(linkedInit.paths.prepDir, primInit.paths.prepDir);
 
-    // 2. External rules.md + transitive linked doc + auto-wake-up when .truth-lines/ absent
+    // 2. External rules.md + explicit --rule-doc + auto-wake-up when .truth-lines/ absent
     const extDir = primInit.paths.stateRoot;
     fs.mkdirSync(path.join(extDir, 'sub'), { recursive: true });
     fs.writeFileSync(path.join(extDir, 'rules.md'), '# Ext Rules\nSee [sub](sub/more.md).\n', 'utf8');
     fs.writeFileSync(path.join(extDir, 'sub/more.md'), '# More Ext Rules\n', 'utf8');
     // Auto-detect (without --external) wakes up existing external binding automatically!
-    const autoWake = resolveState({ repoDir: repo, env, homeDir: base });
+    const autoWake = resolveState({ repoDir: repo, ruleDocs: ['sub/more.md'], env, homeDir: base });
     assert.equal(autoWake.state, 'ready', autoWake.reasons.join('; '));
     assert.equal(autoWake.activeMode, 'external');
     assert.equal(autoWake.rules.status, 'valid');
@@ -1748,10 +1848,10 @@ describe('resolve-state.mjs (unified <state-root>, external zero-footprint, rule
     // Zero files created in target repo
     assert.equal(fs.existsSync(path.join(repo, '.truth-lines')), false);
 
-    // 3. External rules linking into prep/ or runtime/ or worktrees/ fails closed; default external prep/ auto-binds into inputs_hash
+    // 3. External --rule-doc inside prep/ or runtime/ or worktrees/ fails closed; default external prep/ auto-binds into inputs_hash
     fs.mkdirSync(path.join(extDir, 'prep'), { recursive: true });
     fs.writeFileSync(path.join(extDir, 'prep/spec.md'), '# Draft Spec v1\n', 'utf8');
-    const defPrep1 = resolveState({ repoDir: repo, external: true, env, homeDir: base });
+    const defPrep1 = resolveState({ repoDir: repo, external: true, ruleDocs: ['sub/more.md'], env, homeDir: base });
     assert.equal(defPrep1.state, 'ready', defPrep1.reasons.join('; '));
     assert.equal(defPrep1.prepInputs.source, 'default');
     assert.deepEqual(
@@ -1759,21 +1859,22 @@ describe('resolve-state.mjs (unified <state-root>, external zero-footprint, rule
       ['spec.md']
     );
     fs.writeFileSync(path.join(extDir, 'prep/spec.md'), '# Draft Spec v2\n', 'utf8');
-    const defPrep2 = resolveState({ repoDir: repo, external: true, env, homeDir: base });
+    const defPrep2 = resolveState({ repoDir: repo, external: true, ruleDocs: ['sub/more.md'], env, homeDir: base });
     assert.notEqual(defPrep2.inputs_hash, defPrep1.inputs_hash);
     fs.writeFileSync(path.join(extDir, 'prep/spec.md'), '# Draft Spec\n', 'utf8');
+    const beforeRelocate = resolveState({ repoDir: repo, external: true, ruleDocs: ['sub/more.md'], env, homeDir: base });
 
-    // Workspace relocation with identical rules + prep must produce a distinct inputs_hash (canonical roots bound)
+    // Workspace relocation with byte-identical rules + prep must produce a distinct inputs_hash (canonical roots bound, W02)
     const extDirClone = path.join(base, 'cloned-ext-workspace');
     fs.cpSync(extDir, extDirClone, { recursive: true });
-    const relocated = resolveState({ repoDir: repo, externalDir: extDirClone, env, homeDir: base });
+    const relocated = resolveState({ repoDir: repo, externalDir: extDirClone, ruleDocs: ['sub/more.md'], env, homeDir: base });
     assert.equal(relocated.state, 'ready', relocated.reasons.join('; '));
-    assert.notEqual(relocated.inputs_hash, defPrep2.inputs_hash);
+    assert.notEqual(relocated.inputs_hash, beforeRelocate.inputs_hash);
 
-    // On case-insensitive filesystems (macOS), case-variant externalDir must NOT corrupt rules.files[].path
+    // On case-insensitive filesystems (macOS), case-variant externalDir & --rule-doc must NOT corrupt rules.files[].path
     if (process.platform === 'darwin') {
       const upperBase = path.join(base, 'CLONED-EXT-WORKSPACE');
-      const caseVar = resolveState({ repoDir: repo, externalDir: upperBase, env, homeDir: base });
+      const caseVar = resolveState({ repoDir: repo, externalDir: upperBase, ruleDocs: ['SUB/MORE.MD'], env, homeDir: base });
       assert.equal(caseVar.state, 'ready', caseVar.reasons.join('; '));
       assert.deepEqual(
         caseVar.rules.files.map(f => f.path),
@@ -1782,13 +1883,12 @@ describe('resolve-state.mjs (unified <state-root>, external zero-footprint, rule
       assert.equal(caseVar.inputs_hash, relocated.inputs_hash);
     }
 
-    fs.writeFileSync(path.join(extDir, 'rules.md'), '# Ext Rules\nBad [draft](prep/spec.md).\n', 'utf8');
-    const badExtLink = resolveState({ repoDir: repo, external: true, env, homeDir: base });
-    assert.equal(badExtLink.state, 'broken');
-    assert.ok(badExtLink.reasons.some(r => r.includes('ephemeral prep/')));
-    fs.writeFileSync(path.join(extDir, 'rules.md'), '# Ext Rules\nSee [sub](sub/more.md).\n', 'utf8');
+    const badExtRuleDoc = resolveState({ repoDir: repo, external: true, ruleDocs: ['prep/spec.md'], env, homeDir: base });
+    assert.equal(badExtRuleDoc.state, 'broken');
+    assert.ok(badExtRuleDoc.reasons.some(r => r.includes('ephemeral prep/')));
+    assert.equal(resolveState({ repoDir: repo, external: true, ruleDocs: ['../outside.md'], env, homeDir: base }).state, 'broken');
 
-    // 4. Orchestrator --prep-dir hashing, invalidation, containment, and volatile temp rejection
+    // 4. Orchestrator --prep-dir hashing, mixed-source default prep binding (B10), containment, volatile temp rejection, and POSIX backslash identity (B11)
     fs.writeFileSync(path.join(extPrep, 'tech-plan.md'), '# Plan v1\n', 'utf8');
     const withPrep1 = resolveState({ repoDir: repo, external: true, prepDir: extPrep, env, homeDir: base });
     assert.equal(withPrep1.state, 'ready', withPrep1.reasons.join('; '));
@@ -1797,22 +1897,134 @@ describe('resolve-state.mjs (unified <state-root>, external zero-footprint, rule
       withPrep1.prepInputs.files.map(f => f.path),
       ['tech-plan.md']
     );
+    assert.ok(withPrep1.defaultPrepInputs && withPrep1.defaultPrepInputs.files.some(f => f.path === 'spec.md'));
     fs.writeFileSync(path.join(extPrep, 'tech-plan.md'), '# Plan v2\n', 'utf8');
     const withPrep2 = resolveState({ repoDir: repo, external: true, prepDir: extPrep, env, homeDir: base });
     assert.notEqual(withPrep2.inputs_hash, withPrep1.inputs_hash);
+    // Mutating default external prep/spec.md while explicit --prep-dir is active MUST also invalidate inputs_hash (B10)
+    fs.writeFileSync(path.join(extDir, 'prep/spec.md'), '# Draft Spec mutated\n', 'utf8');
+    const withPrep3 = resolveState({ repoDir: repo, external: true, prepDir: extPrep, env, homeDir: base });
+    assert.notEqual(withPrep3.inputs_hash, withPrep2.inputs_hash);
+    fs.writeFileSync(path.join(extDir, 'prep/spec.md'), '# Draft Spec\n', 'utf8');
     // --prep-dir inside target repo or volatile /tmp fails closed in external mode
     assert.equal(resolveState({ repoDir: repo, external: true, prepDir: repo, env, homeDir: base }).state, 'broken');
     assert.equal(resolveState({ repoDir: repo, external: true, prepDir: '/tmp/tl-vol-prep', env, homeDir: base }).state, 'broken');
 
-    // 4b. External .git/info/exclude footprint leak fails closed
+    // POSIX literal backslash filename vs nested path must NOT collide in files[].path or inputs_hash (B11)
+    if (process.platform !== 'win32') {
+      const bsPrepA = path.join(base, 'bs-prep-a');
+      const bsPrepB = path.join(base, 'bs-prep-b');
+      fs.mkdirSync(bsPrepA, { recursive: true });
+      fs.mkdirSync(path.join(bsPrepB, 'a'), { recursive: true });
+      fs.writeFileSync(path.join(bsPrepA, 'a\\b.md'), '# Same bytes\n', 'utf8');
+      fs.writeFileSync(path.join(bsPrepB, 'a', 'b.md'), '# Same bytes\n', 'utf8');
+      const bsResA = resolveState({ repoDir: repo, external: true, prepDir: bsPrepA, env, homeDir: base });
+      const bsResB = resolveState({ repoDir: repo, external: true, prepDir: bsPrepB, env, homeDir: base });
+      assert.equal(bsResA.state, 'ready', bsResA.reasons.join('; '));
+      assert.equal(bsResB.state, 'ready', bsResB.reasons.join('; '));
+      assert.deepEqual(
+        bsResA.prepInputs.files.map(f => f.path),
+        ['a\\b.md']
+      );
+      assert.deepEqual(
+        bsResB.prepInputs.files.map(f => f.path),
+        ['a/b.md']
+      );
+      assert.notEqual(bsResA.inputs_hash, bsResB.inputs_hash);
+      // Distinct missing explicit --prep-dir roots differing only by literal backslash vs slash must not collide
+      const missBs = resolveState({ repoDir: repo, external: true, prepDir: path.join(base, 'missing-a\\b'), env, homeDir: base });
+      const missSl = resolveState({ repoDir: repo, external: true, prepDir: path.join(base, 'missing-a', 'b'), env, homeDir: base });
+      assert.equal(missBs.state, 'ready');
+      assert.equal(missSl.state, 'ready');
+      assert.notEqual(missBs.inputs_hash, missSl.inputs_hash);
+    }
+
+    // 4b. External .git/info/exclude (including negation/glob) & root .gitignore footprint leaks fail closed; symlinked gitCommonDir ancestor does NOT false-positive (R9-3 + R9-6 + B08)
     const excludeFile = path.join(repo, '.git/info/exclude');
     fs.mkdirSync(path.dirname(excludeFile), { recursive: true });
     const origExclude = fs.existsSync(excludeFile) ? fs.readFileSync(excludeFile, 'utf8') : '';
-    fs.writeFileSync(excludeFile, `${origExclude}\n.truth-lines/\n`, 'utf8');
-    const excludeLeak = resolveState({ repoDir: repo, external: true, env, homeDir: base });
-    assert.equal(excludeLeak.state, 'broken');
-    assert.ok(excludeLeak.footprintLeaks.includes('.git/info/exclude'));
+    for (const leakLine of ['.truth-lines/', '!.truth-lines/', '.truth-lines*']) {
+      fs.writeFileSync(excludeFile, `${origExclude}\n${leakLine}\n`, 'utf8');
+      const excludeLeak = resolveState({ repoDir: repo, external: true, env, homeDir: base });
+      assert.equal(excludeLeak.state, 'broken', `Expected broken for exclude leak: ${leakLine}`);
+      assert.ok(excludeLeak.footprintLeaks.includes('.git/info/exclude'));
+    }
     fs.writeFileSync(excludeFile, origExclude, 'utf8');
+
+    // Root .gitignore external footprint leak (untracked new .gitignore or modified tracked .gitignore)
+    const rootGiFile = path.join(repo, '.gitignore');
+    fs.writeFileSync(rootGiFile, 'dist/\n.truth-lines/\n', 'utf8');
+    const rootGiLeak = resolveState({ repoDir: repo, external: true, env, homeDir: base });
+    assert.equal(rootGiLeak.state, 'broken');
+    assert.ok(rootGiLeak.footprintLeaks.includes('.gitignore'));
+    // Untouched committed upstream .gitignore (without .truth-lines, or matching HEAD) stays clean
+    fs.writeFileSync(rootGiFile, 'dist/\n', 'utf8');
+    runGit(repo, ['add', '.gitignore']);
+    runGit(repo, ['commit', '-q', '-m', 'add upstream gitignore']);
+    assert.equal(resolveState({ repoDir: repo, external: true, env, homeDir: base }).state, 'ready');
+    fs.writeFileSync(rootGiFile, 'dist/\n!.truth-lines/\n', 'utf8');
+    const rootGiModLeak = resolveState({ repoDir: repo, external: true, env, homeDir: base });
+    assert.equal(rootGiModLeak.state, 'broken');
+    assert.ok(rootGiModLeak.footprintLeaks.includes('.gitignore'));
+    runGit(repo, ['checkout', '--', '.gitignore']);
+
+    // Linked worktree / separate git-dir accessed through a symlinked parent must NOT false-positive on .git/info/exclude (R9-3)
+    if (process.platform !== 'win32') {
+      const symGitReal = path.join(base, 'real-gitdir-holder');
+      const symGitLink = path.join(base, 'sym-gitdir-holder');
+      const sepRepo = path.join(base, 'sep-git-repo');
+      fs.mkdirSync(symGitReal, { recursive: true });
+      fs.symlinkSync(symGitReal, symGitLink);
+      fs.mkdirSync(sepRepo, { recursive: true });
+      runGit(sepRepo, ['init', '-q', '--template=', '-b', 'main', `--separate-git-dir=${path.join(symGitLink, 'repo.git')}`]);
+      runGit(sepRepo, ['config', 'user.email', 'test@example.com']);
+      runGit(sepRepo, ['config', 'user.name', 'Test User']);
+      fs.writeFileSync(path.join(sepRepo, 'a.txt'), 'hi\n', 'utf8');
+      runGit(sepRepo, ['add', 'a.txt']);
+      runGit(sepRepo, ['commit', '-q', '-m', 'init']);
+      const sepExtRes = resolveState({ repoDir: sepRepo, external: true, env, homeDir: base });
+      assert.equal(sepExtRes.state, 'ready', sepExtRes.reasons.join('; '));
+      assert.deepEqual(sepExtRes.footprintLeaks, []);
+    }
+
+    // 4c. Volatility checks on protected child dirs & linked external rules (B07)
+    for (const volChild of [path.join(extDir, 'runtime'), path.join(extDir, 'worktrees')]) {
+      const volChildEnv = makeNonVolEnv({ TRUTH_LINES_HOME: tlHome, HOME: base, XDG_CONFIG_HOME: base, TMPDIR: volChild });
+      const volChildRes = resolveState({ repoDir: repo, external: true, env: volChildEnv, homeDir: base });
+      assert.equal(volChildRes.state, 'broken', `Expected volatile failure for TMPDIR=${volChild}`);
+    }
+    const volRuleDir = path.join(extDir, 'volatile-rules');
+    fs.mkdirSync(volRuleDir, { recursive: true });
+    fs.writeFileSync(path.join(volRuleDir, 'r.md'), '# Volatile rule\n', 'utf8');
+    const volRuleEnv = makeNonVolEnv({ TRUTH_LINES_HOME: tlHome, HOME: base, XDG_CONFIG_HOME: base, TMPDIR: volRuleDir });
+    const volRuleRes = resolveState({ repoDir: repo, external: true, ruleDocs: ['volatile-rules/r.md'], env: volRuleEnv, homeDir: base });
+    assert.equal(volRuleRes.state, 'broken');
+    assert.ok(volRuleRes.reasons.some(r => r.includes('volatile temporary directory')));
+    fs.rmSync(volRuleDir, { recursive: true, force: true });
+
+    // 4d. Unsafe external discovery under symlinked HOME fails closed on auto-detect; rejected symlinked root never leaks draft filenames (B06)
+    if (process.platform !== 'win32') {
+      const realHomeForSym = path.join(base, 'real-home-for-sym');
+      const symHome = path.join(base, 'sym-home');
+      const repoKey = deriveRepoKey('github.com/example-org/sample-app');
+      const hiddenExtDir = path.join(realHomeForSym, '.config', 'truth-lines', 'projects', repoKey);
+      fs.mkdirSync(path.join(hiddenExtDir, 'prep'), { recursive: true });
+      fs.writeFileSync(path.join(hiddenExtDir, 'rules.md'), '# Hidden rules\n', 'utf8');
+      fs.writeFileSync(path.join(hiddenExtDir, 'prep', 'private-name.md'), '# Secret draft\n', 'utf8');
+      fs.symlinkSync(realHomeForSym, symHome);
+      const symHomeEnv = makeNonVolEnv({ HOME: symHome, XDG_CONFIG_HOME: path.join(symHome, '.config') });
+      const autoSymHome = resolveState({ repoDir: repo, env: symHomeEnv, homeDir: symHome });
+      assert.equal(autoSymHome.activeMode, 'external');
+      assert.equal(autoSymHome.state, 'broken');
+      assert.deepEqual(autoSymHome.external.unretiredPrepDrafts.files, []);
+
+      // Direct symlinked externalDir must NOT enumerate prep/private-name.md
+      const symExtRoot = path.join(base, 'sym-ext-root');
+      fs.symlinkSync(hiddenExtDir, symExtRoot);
+      const directSymExt = resolveState({ repoDir: repo, externalDir: symExtRoot, env, homeDir: base });
+      assert.equal(directSymExt.state, 'broken');
+      assert.deepEqual(directSymExt.external.unretiredPrepDrafts.files, []);
+    }
 
     // 5. Dynamic precedence & dormancy: adding tracked in-repo .truth-lines/ wins and marks external dormant with unretired prep drafts
     fs.mkdirSync(path.join(extDir, 'runtime'), { recursive: true });
@@ -1872,6 +2084,39 @@ describe('resolve-state.mjs (unified <state-root>, external zero-footprint, rule
     assert.equal(explicitRemote.state, 'ready', explicitRemote.reasons.join('; '));
     assert.equal(explicitRemote.repo.repoId, 'github.com/backup-org/sample-app');
 
+    // Dormant multi-remote bindings must still surface unretired external prep/ drafts when preferred remote is unbound (R9-5)
+    fs.mkdirSync(path.join(repo, '.truth-lines'), { recursive: true });
+    fs.copyFileSync(
+      path.join(REPO_ROOT, 'skills/truth-lines/assets/templates/truth-lines.gitignore'),
+      path.join(repo, '.truth-lines/.gitignore')
+    );
+    runGit(repo, ['add', '.truth-lines/.gitignore']);
+    const dormantMulti = resolveState({ repoDir: repo, env, homeDir: base });
+    assert.equal(dormantMulti.activeMode, 'in-repo');
+    assert.equal(dormantMulti.state, 'ready', dormantMulti.reasons.join('; '));
+    assert.equal(dormantMulti.external.dormant, true);
+    assert.equal(dormantMulti.external.unretiredPrepDrafts.status, 'present');
+    assert.ok(
+      dormantMulti.external.unretiredPrepDrafts.files.some(f => f.endsWith('/prep/spec.md')),
+      `Expected dormant multi-remote draft, got: ${JSON.stringify(dormantMulti.external.unretiredPrepDrafts)}`
+    );
+    runGit(repo, ['rm', '-rf', '-q', '--cached', '.truth-lines']);
+    fs.rmSync(path.join(repo, '.truth-lines'), { recursive: true, force: true });
+
+    // Special remote name '__proto__' must NOT be lost in remote map (B05)
+    const protoRepo = path.join(base, 'proto-remote-repo');
+    fs.mkdirSync(protoRepo, { recursive: true });
+    initGitRepo(protoRepo);
+    runGit(protoRepo, ['remote', 'add', 'origin', 'https://github.com/example-org/proto-a.git']);
+    runGit(protoRepo, ['remote', 'add', '__proto__', 'https://github.com/example-org/proto-b.git']);
+    const protoRes = resolveState({ repoDir: protoRepo, external: true, env, homeDir: base });
+    assert.equal(protoRes.state, 'broken');
+    assert.equal(protoRes.repo.remoteAmbiguous, true);
+    assert.equal(protoRes.repo.candidateRepoIds.length, 2);
+    const protoSelected = resolveState({ repoDir: protoRepo, external: true, remote: '__proto__', env, homeDir: base });
+    assert.equal(protoSelected.state, 'ready', protoSelected.reasons.join('; '));
+    assert.equal(protoSelected.repo.repoId, 'github.com/example-org/proto-b');
+
     // 7b. Non-Git --remote fails closed; CLI rejects duplicate options
     const nonGitDir = path.join(base, 'non-git-dir');
     fs.mkdirSync(nonGitDir, { recursive: true });
@@ -1916,12 +2161,13 @@ describe('resolve-state.mjs (unified <state-root>, external zero-footprint, rule
         assert.equal(autoBlocked.activeMode, 'external');
         assert.equal(autoBlocked.state, 'blocked');
 
-        // In-repo mode wins when .truth-lines/ exists, while still surfacing external.unretiredPrepDrafts.status === 'blocked'
+        // In-repo mode wins when tracked .truth-lines/ exists, while still surfacing external.unretiredPrepDrafts.status === 'blocked'
         fs.mkdirSync(path.join(repo, '.truth-lines'), { recursive: true });
         fs.copyFileSync(
           path.join(REPO_ROOT, 'skills/truth-lines/assets/templates/truth-lines.gitignore'),
           path.join(repo, '.truth-lines/.gitignore')
         );
+        runGit(repo, ['add', '.truth-lines/.gitignore']);
         const dormantBlocked = resolveState({
           repoDir: repo,
           remote: 'origin',
@@ -1929,8 +2175,9 @@ describe('resolve-state.mjs (unified <state-root>, external zero-footprint, rule
           homeDir: lockedParent,
         });
         assert.equal(dormantBlocked.activeMode, 'in-repo');
-        assert.equal(dormantBlocked.state, 'ready');
+        assert.equal(dormantBlocked.state, 'ready', dormantBlocked.reasons.join('; '));
         assert.equal(dormantBlocked.external.unretiredPrepDrafts.status, 'blocked');
+        runGit(repo, ['rm', '-rf', '-q', '--cached', '.truth-lines']);
         fs.rmSync(path.join(repo, '.truth-lines'), { recursive: true, force: true });
       } finally {
         fs.chmodSync(lockedParent, 0o700);

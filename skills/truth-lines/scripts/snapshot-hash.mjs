@@ -28,7 +28,7 @@ function buildSanitizedGitEnv() {
 function isMainScript(metaUrl) {
   if (!process.argv[1]) return false;
   try {
-    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(metaUrl));
+    return fs.realpathSync.native(process.argv[1]) === fs.realpathSync.native(fileURLToPath(metaUrl));
   } catch {
     return path.resolve(process.argv[1]) === path.resolve(fileURLToPath(metaUrl));
   }
@@ -391,7 +391,7 @@ function hashScopedWorktree(hasher, prefix, realRepo, visited, currentHead = nul
       updateField(hasher, `${prefix}SUB_STATE`, 'UNINITIALIZED');
       continue;
     }
-    const subReal = fs.realpathSync(subPathStr);
+    const subReal = fs.realpathSync.native(subPathStr);
     if (visited.has(subReal)) {
       updateField(hasher, `${prefix}SUB_STATE`, 'CYCLE_SKIPPED');
       continue;
@@ -422,14 +422,14 @@ export function computeSnapshotHash({ repo = '.', base = null } = {}) {
   if (!fs.existsSync(absRepo) || !fs.statSync(absRepo).isDirectory()) {
     throw new Error(`Repository path is not an existing directory: ${absRepo}`);
   }
-  const realRepo = fs.realpathSync(absRepo);
+  const realRepo = fs.realpathSync.native(absRepo);
 
   const inside = git(realRepo, ['rev-parse', '--is-inside-work-tree'], { allowFailure: true });
   if (!inside || inside.trim() !== 'true') {
     throw new Error(`Path is not inside a Git work tree: ${realRepo}`);
   }
 
-  const topLevel = fs.realpathSync(git(realRepo, ['rev-parse', '--show-toplevel']).trim());
+  const topLevel = fs.realpathSync.native(git(realRepo, ['rev-parse', '--show-toplevel']).trim());
   if (realRepo !== topLevel && !realRepo.startsWith(topLevel + path.sep)) {
     throw new Error(`Discovered Git top-level (${topLevel}) does not contain repository path: ${realRepo}`);
   }
