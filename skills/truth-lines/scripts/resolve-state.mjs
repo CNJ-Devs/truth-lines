@@ -951,16 +951,19 @@ export function detectRepoIdentity(
     const topRes = gitExecRaw(realRoot, ['rev-parse', '--show-toplevel'], env);
     const gitDirRes = gitExecRaw(realRoot, ['rev-parse', '--git-dir'], env);
     const commonDirRes = gitExecRaw(realRoot, ['rev-parse', '--git-common-dir'], env);
+    const topOut = topRes.stdout.replace(/\r?\n$/, '');
+    const gitDirOut = gitDirRes.stdout.replace(/\r?\n$/, '');
+    const commonDirOut = commonDirRes.stdout.replace(/\r?\n$/, '');
     if (!insideRes.ok) recordGitFailure('git rev-parse --is-inside-work-tree', insideRes);
     if (!bareRes.ok) recordGitFailure('git rev-parse --is-bare-repository', bareRes);
-    if (!topRes.ok || !topRes.stdout.trim()) recordGitFailure('git rev-parse --show-toplevel', topRes);
-    if (!gitDirRes.ok || !gitDirRes.stdout.trim()) recordGitFailure('git rev-parse --git-dir', gitDirRes);
-    if (!commonDirRes.ok || !commonDirRes.stdout.trim()) recordGitFailure('git rev-parse --git-common-dir', commonDirRes);
+    if (!topRes.ok || !topOut) recordGitFailure('git rev-parse --show-toplevel', topRes);
+    if (!gitDirRes.ok || !gitDirOut) recordGitFailure('git rev-parse --git-dir', gitDirRes);
+    if (!commonDirRes.ok || !commonDirOut) recordGitFailure('git rev-parse --git-common-dir', commonDirRes);
     insideStr = insideRes.stdout.trim();
     bareStr = bareRes.stdout.trim();
-    rawTop = topRes.stdout.trim();
-    rawGitDir = gitDirRes.stdout.trim();
-    rawCommonDir = commonDirRes.stdout.trim();
+    rawTop = topOut;
+    rawGitDir = gitDirOut;
+    rawCommonDir = commonDirOut;
   }
 
   if (insideStr !== 'true') {
@@ -1306,8 +1309,9 @@ function validateExternalContainment(
     try {
       const probeDir = fs.statSync(probe).isDirectory() ? probe : path.dirname(probe);
       const probeTopRes = gitExecRaw(probeDir, ['rev-parse', '--show-toplevel'], env);
-      if (probeTopRes.ok && probeTopRes.stdout.trim()) {
-        const probeTop = resolveCanonicalPath(probeTopRes.stdout.trim());
+      const rawProbeTop = probeTopRes.stdout.replace(/\r?\n$/, '');
+      if (probeTopRes.ok && rawProbeTop) {
+        const probeTop = resolveCanonicalPath(rawProbeTop);
         if (isSameOrInside(repoIdentity.gitTop, probeTop)) {
           return {
             safe: false,

@@ -2453,6 +2453,7 @@ describe('resolve-state.mjs (unified <state-root>, external zero-footprint, rule
     fs.mkdirSync(validSub, { recursive: true });
     const validSubRes = resolveState({ repoDir: validSub, env, homeDir: base });
     assert.equal(validSubRes.state, 'ready', validSubRes.reasons.join('; '));
+    assert.equal(validSubRes.repo.isGitRepo, true);
     assert.equal(validSubRes.repo.gitTop, fs.realpathSync.native(outerRepo));
 
     const validNestedRepo = path.join(outerRepo, 'nested-valid');
@@ -2460,6 +2461,7 @@ describe('resolve-state.mjs (unified <state-root>, external zero-footprint, rule
     initGitRepo(validNestedRepo);
     const validNestedRes = resolveState({ repoDir: validNestedRepo, env, homeDir: base });
     assert.equal(validNestedRes.state, 'ready', validNestedRes.reasons.join('; '));
+    assert.equal(validNestedRes.repo.isGitRepo, true);
     assert.equal(validNestedRes.repo.gitTop, fs.realpathSync.native(validNestedRepo));
 
     const nestedEmptyGit = path.join(outerRepo, 'nested-empty-git');
@@ -2499,5 +2501,19 @@ describe('resolve-state.mjs (unified <state-root>, external zero-footprint, rule
     assert.equal(unsafeNestedExt.state, 'broken');
     assert.equal(unsafeNestedExt.external.safety.safe, false);
     assert.equal(unsafeNestedExt.external.safety.reason, 'unsafe_external_dir');
+
+    if (process.platform !== 'win32') {
+      const outerTrailingSpace = path.join(base, 'outer-space ');
+      const spaceNestedBroken = path.join(outerTrailingSpace, 'nested-empty');
+      const spaceExtWs = path.join(spaceNestedBroken, 'ext-ws');
+      fs.mkdirSync(outerTrailingSpace, { recursive: true });
+      initGitRepo(outerTrailingSpace);
+      fs.mkdirSync(path.join(spaceNestedBroken, '.git'), { recursive: true });
+      fs.mkdirSync(spaceExtWs, { recursive: true });
+      const spaceUnsafeExt = resolveState({ repoDir: validRepo, externalDir: spaceExtWs, env, homeDir: base });
+      assert.equal(spaceUnsafeExt.state, 'broken');
+      assert.equal(spaceUnsafeExt.external.safety.safe, false);
+      assert.equal(spaceUnsafeExt.external.safety.reason, 'unsafe_external_dir');
+    }
   });
 });
