@@ -1,0 +1,13 @@
+{
+  "name": "truth-lines",
+  "version": "0.1.0",
+  "description": "Independent white-box alignment and adversarial review for AI coding: progressive pre-code design/logic basis preparation, two-stage no-invention logic-closure auditing, snapshot-bound independent code/doc/consistency review, and 4-axis finding evaluation.",
+  "author": {
+    "name": "CNJ-Devs"
+  },
+  "license": "MIT",
+  "repository": "https://github.com/CNJ-Devs/truth-lines",
+  "skills": [
+    "./skills/truth-lines"
+  ]
+}
