@@ -8,7 +8,6 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import * as acorn from 'acorn';
-import * as walk from 'acorn-walk';
 import GithubSlugger from 'github-slugger';
 import { fromMarkdown } from 'mdast-util-from-markdown';
 import { gfmFromMarkdown } from 'mdast-util-gfm';
@@ -22,6 +21,8 @@ const GFM_EXTENSIONS = [gfm()];
 const GFM_MDAST_EXTENSIONS = [gfmFromMarkdown()];
 const MD_PARSE_CACHE = new Map();
 const MAX_MD_CACHE_ENTRIES = 256;
+const VERIFIED_JSON_CACHE = new Set();
+const MAX_JSON_CACHE_ENTRIES = 256;
 const REQUIRED_SKILL_ROUTES = new Map([
   ['align', 'playbooks/align.md'],
   ['audit', 'playbooks/audit.md'],
@@ -49,8 +50,27 @@ const REQUIRED_ROOT_DOCS = ['README.md', 'AGENTS.md'];
 const YAML_ALWAYS_PROHIBITED_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]/;
 const YAML_UNQUOTED_PROHIBITED_RE = /[\x7F\u0080-\u0084\u0086-\u009F]/;
 const FORBIDDEN_LOADER_IDENTIFIERS = new Set(['createRequire', 'getBuiltinModule']);
-const SENSITIVE_GLOBAL_OBJECTS = new Set(['process', 'globalThis', 'global']);
-const LOADABLE_MODULE_EXT_RE = /\.(?:mjs|js|cjs)$/i;
+const FORBIDDEN_GLOBAL_CONTAINERS = new Set(['globalThis', 'global']);
+const SAFE_PROCESS_PROPS = new Set([
+  'argv',
+  'env',
+  'stdout',
+  'stderr',
+  'stdin',
+  'exit',
+  'exitCode',
+  'platform',
+  'cwd',
+  'pid',
+  'version',
+  'versions',
+  'execPath',
+  'hrtime',
+  'nextTick',
+  'once',
+  'on',
+]);
+const LOADABLE_MODULE_EXT_RE = /\.(?:mjs|js|cjs)$/;
 const SEMVER_RE =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 const NEUTRAL_LAYER_FORBIDDEN_RE =
@@ -90,6 +110,37 @@ function isSafeRelativeManifestPath(p) {
   if (typeof p !== 'string' || !p.startsWith('./') || p.includes('\\') || p.includes('\0')) return false;
   const parts = p.split('/');
   return !parts.includes('..');
+}
+
+function canonicalFileId(absPath) {
+  const real = fs.realpathSync.native(absPath);
+  const st = fs.statSync(real);
+  return st.ino ? `${st.dev}:${st.ino}` : real;
+}
+
+function walkEstree(rootNode, visitor) {
+  const stack = [{ node: rootNode, parent: null, parentKey: null }];
+  while (stack.length > 0) {
+    const { node, parent, parentKey } = stack.pop();
+    if (!node || typeof node !== 'object' || typeof node.type !== 'string') continue;
+    visitor(node, parent, parentKey);
+    const keys = Object.keys(node);
+    for (let i = keys.length - 1; i >= 0; i -= 1) {
+      const key = keys[i];
+      if (key === 'type' || key === 'start' || key === 'end' || key === 'loc' || key === 'range') continue;
+      const child = node[key];
+      if (Array.isArray(child)) {
+        for (let j = child.length - 1; j >= 0; j -= 1) {
+          const el = child[j];
+          if (el && typeof el === 'object' && typeof el.type === 'string') {
+            stack.push({ node: el, parent: node, parentKey: key });
+          }
+        }
+      } else if (child && typeof child === 'object' && typeof child.type === 'string') {
+        stack.push({ node: child, parent: node, parentKey: key });
+      }
+    }
+  }
 }
 
 function hasForbiddenDepValue(val) {
@@ -208,140 +259,96 @@ function checkJsSyntaxWithNode(absFile, rel, raw, errors) {
 }
 
 function checkDecodedJsPrivacy(ast, rel, errors) {
-  walk.full(ast, node => {
+  walkEstree(ast, node => {
     if (node.type === 'Literal' && typeof node.value === 'string') {
       checkPrivacyLeaks(rel, node.value, errors);
     } else if (node.type === 'TemplateElement' && typeof node.value?.cooked === 'string') {
       checkPrivacyLeaks(rel, node.value.cooked, errors);
-    } else if (
-      (node.type === 'Property' || node.type === 'MethodDefinition' || node.type === 'PropertyDefinition') &&
-      !node.computed &&
-      node.key?.type === 'Literal' &&
-      typeof node.key.value === 'string'
-    ) {
-      checkPrivacyLeaks(rel, node.key.value, errors);
     }
   });
 }
 
+function isNonReferenceIdentifierPosition(node, parent, parentKey) {
+  if (!parent) return false;
+  if (parent.type === 'MemberExpression' && !parent.computed && parentKey === 'property') return true;
+  if (parent.type === 'Property' && !parent.computed && parentKey === 'key' && !parent.shorthand) return true;
+  if (
+    (parent.type === 'MethodDefinition' || parent.type === 'PropertyDefinition') &&
+    !parent.computed &&
+    parentKey === 'key'
+  ) {
+    return true;
+  }
+  if (parent.type === 'LabeledStatement' && parentKey === 'label') return true;
+  if ((parent.type === 'BreakStatement' || parent.type === 'ContinueStatement') && parentKey === 'label') return true;
+  return false;
+}
+
 function checkZeroExternalImports(ast, absFile, realSkillRoot, rel, errors) {
   const specs = [];
-  walk.ancestor(ast, {
-    ImportDeclaration(node) {
-      const source = typeof node.source?.value === 'string' ? node.source.value : null;
-      if (source !== null) specs.push(source);
-      for (const spec of node.specifiers || []) {
-        if (
-          source === 'node:process' &&
-          (spec.type === 'ImportNamespaceSpecifier' || spec.type === 'ImportDefaultSpecifier')
-        ) {
-          errors.push(
-            `${rel}: default or namespace import of node:process forbidden in self-contained skill script (use named imports or direct process.<prop>)`
-          );
-          continue;
-        }
-        if (spec.type !== 'ImportSpecifier') continue;
-        const importedName =
-          spec.imported?.type === 'Identifier'
-            ? spec.imported.name
-            : spec.imported?.type === 'Literal' && typeof spec.imported.value === 'string'
-              ? spec.imported.value
-              : null;
-        if (importedName && FORBIDDEN_LOADER_IDENTIFIERS.has(importedName)) {
-          errors.push(`${rel}: dynamic module loader API (${importedName}) forbidden in self-contained skill script`);
-        }
-      }
-    },
-    ExportNamedDeclaration(node) {
+  walkEstree(ast, (node, parent, parentKey) => {
+    if (node.type === 'ImportDeclaration' || node.type === 'ExportNamedDeclaration' || node.type === 'ExportAllDeclaration') {
       if (typeof node.source?.value === 'string') specs.push(node.source.value);
       for (const spec of node.specifiers || []) {
-        if (spec.type !== 'ExportSpecifier') continue;
-        const localName =
-          spec.local?.type === 'Identifier'
-            ? spec.local.name
-            : spec.local?.type === 'Literal' && typeof spec.local.value === 'string'
-              ? spec.local.value
+        const keyNode = spec.type === 'ImportSpecifier' ? spec.imported : spec.type === 'ExportSpecifier' ? spec.local : null;
+        const name =
+          keyNode?.type === 'Identifier'
+            ? keyNode.name
+            : keyNode?.type === 'Literal' && typeof keyNode.value === 'string'
+              ? keyNode.value
               : null;
-        if (localName && FORBIDDEN_LOADER_IDENTIFIERS.has(localName)) {
-          errors.push(`${rel}: dynamic module loader API (${localName}) forbidden in self-contained skill script`);
+        if (name && FORBIDDEN_LOADER_IDENTIFIERS.has(name)) {
+          errors.push(`${rel}: dynamic module loader API (${name}) forbidden in self-contained skill script`);
         }
       }
-    },
-    ExportAllDeclaration(node) {
-      if (typeof node.source?.value === 'string') specs.push(node.source.value);
-    },
-    ImportExpression(node) {
+    } else if (node.type === 'ImportExpression') {
       const arg = extractStaticStringArg(node.source);
       if (arg.ok) {
         specs.push(arg.value);
       } else {
         errors.push(`${rel}: dynamic or computed import() forbidden in self-contained skill script`);
       }
-    },
-    Identifier(node, ancestors) {
+    } else if (node.type === 'Identifier') {
       if (FORBIDDEN_LOADER_IDENTIFIERS.has(node.name)) {
         errors.push(`${rel}: dynamic module loader API (${node.name}) forbidden in self-contained skill script`);
       }
-      if (!SENSITIVE_GLOBAL_OBJECTS.has(node.name)) return;
-      const parent = ancestors[ancestors.length - 2];
-      if (parent?.type === 'MemberExpression' && !parent.computed && parent.property === node) return;
-      if (parent?.type === 'Property' && !parent.computed && parent.key === node && !parent.shorthand) return;
-      if (
-        (parent?.type === 'MethodDefinition' || parent?.type === 'PropertyDefinition') &&
-        !parent.computed &&
-        parent.key === node
-      ) {
-        return;
+      if (isNonReferenceIdentifierPosition(node, parent, parentKey)) return;
+      if (FORBIDDEN_GLOBAL_CONTAINERS.has(node.name)) {
+        errors.push(`${rel}: global object container (${node.name}) forbidden in self-contained skill script`);
+      } else if (node.name === 'require' && !(parent?.type === 'CallExpression' && parentKey === 'callee')) {
+        errors.push(`${rel}: indirect require reference forbidden in self-contained skill script`);
+      } else if (node.name === 'process') {
+        const isAllowedDirectProp =
+          parent?.type === 'MemberExpression' &&
+          !parent.computed &&
+          parentKey === 'object' &&
+          parent.property?.type === 'Identifier' &&
+          SAFE_PROCESS_PROPS.has(parent.property.name);
+        if (!isAllowedDirectProp) {
+          errors.push(
+            `${rel}: indirect, destructured, computed, or non-allowlisted access to process forbidden in self-contained skill script`
+          );
+        }
       }
-      if (parent?.type === 'MemberExpression' && !parent.computed && parent.object === node) return;
-      errors.push(
-        `${rel}: indirect, destructured, or computed access to ${node.name} forbidden in self-contained skill script`
-      );
-    },
-    MemberExpression(node) {
-      const propName = !node.computed && node.property?.type === 'Identifier' ? node.property.name : null;
-      if (!propName) return;
-      if (FORBIDDEN_LOADER_IDENTIFIERS.has(propName)) {
-        errors.push(`${rel}: dynamic module loader API (${propName}) forbidden in self-contained skill script`);
-      } else if (
-        propName === 'require' &&
-        node.object?.type === 'Identifier' &&
-        (node.object.name === 'globalThis' || node.object.name === 'global')
-      ) {
-        errors.push(`${rel}: global require access forbidden in self-contained skill script`);
+    } else if (node.type === 'Literal' && typeof node.value === 'string') {
+      if (FORBIDDEN_LOADER_IDENTIFIERS.has(node.value)) {
+        const isKeyOrProp =
+          (parent?.type === 'MemberExpression' && parentKey === 'property') ||
+          (parent?.type === 'Property' && parentKey === 'key') ||
+          (parent?.type === 'MethodDefinition' && parentKey === 'key') ||
+          (parent?.type === 'PropertyDefinition' && parentKey === 'key');
+        if (isKeyOrProp) {
+          errors.push(`${rel}: dynamic module loader API (${node.value}) forbidden in self-contained skill script`);
+        }
       }
-    },
-    ObjectPattern(node) {
+    } else if (node.type === 'ObjectPattern') {
       for (const prop of node.properties) {
         if (prop.type !== 'Property') continue;
         if (prop.computed) {
           errors.push(`${rel}: computed destructuring key forbidden in self-contained skill script`);
-          continue;
-        }
-        const name =
-          prop.key?.type === 'Identifier'
-            ? prop.key.name
-            : prop.key?.type === 'Literal' && typeof prop.key.value === 'string'
-              ? prop.key.value
-              : null;
-        if (name && FORBIDDEN_LOADER_IDENTIFIERS.has(name)) {
-          errors.push(`${rel}: dynamic module loader API (${name}) forbidden in self-contained skill script`);
         }
       }
-    },
-    Property(node) {
-      if (node.computed) return;
-      const name =
-        node.key?.type === 'Identifier'
-          ? node.key.name
-          : node.key?.type === 'Literal' && typeof node.key.value === 'string'
-            ? node.key.value
-            : null;
-      if (name && FORBIDDEN_LOADER_IDENTIFIERS.has(name)) {
-        errors.push(`${rel}: dynamic module loader API (${name}) forbidden in self-contained skill script`);
-      }
-    },
-    CallExpression(node) {
+    } else if (node.type === 'CallExpression') {
       if (!isRequireCallee(node.callee)) return;
       const arg = node.arguments.length === 1 ? extractStaticStringArg(node.arguments[0]) : { ok: false };
       if (arg.ok) {
@@ -349,12 +356,18 @@ function checkZeroExternalImports(ast, absFile, realSkillRoot, rel, errors) {
       } else {
         errors.push(`${rel}: dynamic or computed require() forbidden in self-contained skill script`);
       }
-    },
+    }
   });
 
   for (const spec of specs) {
     if (spec === 'node:module' || spec.startsWith('node:module/')) {
       errors.push(`${rel}: node:module loader import forbidden in self-contained skill script (${JSON.stringify(spec)})`);
+      continue;
+    }
+    if (spec === 'node:process' || spec.startsWith('node:process/')) {
+      errors.push(
+        `${rel}: node:process import forbidden in self-contained skill script (use direct allowlisted process.<prop>)`
+      );
       continue;
     }
     if (spec.startsWith('node:')) {
@@ -442,6 +455,9 @@ function checkDecodedPrivacyLeaks(rel, value, errors, { localPathsOnly = false }
 }
 
 function checkJsonDuplicateKeysAndPrivacy(rel, raw, errors, { localPathsOnly = false } = {}) {
+  const cacheKey = `${localPathsOnly ? '1' : '0'}\0${crypto.createHash('sha256').update(raw).digest('hex')}`;
+  if (VERIFIED_JSON_CACHE.has(cacheKey)) return;
+  const beforeLen = errors.length;
   const doc = YAML.parseDocument(raw, { strict: true, uniqueKeys: true });
   if (doc.errors.length > 0) {
     errors.push(`Invalid or duplicate-key JSON in ${rel}: ${doc.errors[0].message}`);
@@ -457,6 +473,10 @@ function checkJsonDuplicateKeysAndPrivacy(rel, raw, errors, { localPathsOnly = f
       }
     },
   });
+  if (errors.length === beforeLen) {
+    if (VERIFIED_JSON_CACHE.size >= MAX_JSON_CACHE_ENTRIES) VERIFIED_JSON_CACHE.clear();
+    VERIFIED_JSON_CACHE.add(cacheKey);
+  }
 }
 
 function buildSanitizedGitEnv() {
@@ -580,8 +600,12 @@ function parseMarkdownPure(mdBody) {
       if (typeof node.alt === 'string') decodedTexts.push(node.alt);
     } else if (node.type === 'imageReference') {
       if (typeof node.alt === 'string') decodedTexts.push(node.alt);
+    } else if (node.type === 'code') {
+      if (typeof node.lang === 'string') decodedTexts.push(node.lang);
+      if (typeof node.meta === 'string') decodedTexts.push(node.meta);
+      if (typeof node.value === 'string') decodedTexts.push(node.value);
     } else if (
-      (node.type === 'text' || node.type === 'code' || node.type === 'inlineCode') &&
+      (node.type === 'text' || node.type === 'inlineCode') &&
       typeof node.value === 'string'
     ) {
       decodedTexts.push(node.value);
@@ -657,7 +681,7 @@ function verifyEffectiveGitignore(root, skillFiles, errors) {
 
 export function verifyRepo(repoRoot) {
   const resolvedRoot = path.resolve(repoRoot);
-  const root = fs.existsSync(resolvedRoot) ? fs.realpathSync(resolvedRoot) : resolvedRoot;
+  const root = fs.existsSync(resolvedRoot) ? fs.realpathSync.native(resolvedRoot) : resolvedRoot;
   const errors = [];
 
   const skillRoot = path.join(root, SKILL_REL);
@@ -669,7 +693,7 @@ export function verifyRepo(repoRoot) {
     errors.push(`Symlink not allowed for skill root: ${SKILL_REL}/`);
   } else {
     skillRootValid = true;
-    realSkillRoot = fs.realpathSync(skillRoot);
+    realSkillRoot = fs.realpathSync.native(skillRoot);
   }
 
   const skillFiles = skillRootValid
@@ -854,7 +878,7 @@ export function verifyRepo(repoRoot) {
     if (!Array.isArray(plugin.skills) || !plugin.skills.includes('./skills/truth-lines')) {
       errors.push(`.claude-plugin/plugin.json skills must include "./skills/truth-lines"`);
     } else {
-      const seenSkillRealPaths = new Set();
+      const seenSkillIds = new Set();
       for (const entry of plugin.skills) {
         if (!isSafeRelativeManifestPath(entry)) {
           errors.push(
@@ -867,12 +891,13 @@ export function verifyRepo(repoRoot) {
           errors.push(`.claude-plugin/plugin.json skill path does not exist: ${entry}`);
           continue;
         }
-        const realEntry = fs.realpathSync(entryAbs);
-        if (seenSkillRealPaths.has(realEntry)) {
+        const realEntry = fs.realpathSync.native(entryAbs);
+        const entryId = canonicalFileId(realEntry);
+        if (seenSkillIds.has(entryId)) {
           errors.push(`.claude-plugin/plugin.json contains duplicate skill target: ${entry}`);
           continue;
         }
-        seenSkillRealPaths.add(realEntry);
+        seenSkillIds.add(entryId);
         if (realEntry !== root && !realEntry.startsWith(root + path.sep)) {
           errors.push(`.claude-plugin/plugin.json skill path escapes repository root: ${entry}`);
           continue;
@@ -891,7 +916,7 @@ export function verifyRepo(repoRoot) {
           errors.push(`.claude-plugin/plugin.json skill SKILL.md must be a regular file (not symlink/dir): ${entry}`);
           continue;
         }
-        const realEntrySkillMd = fs.realpathSync(entrySkillMd);
+        const realEntrySkillMd = fs.realpathSync.native(entrySkillMd);
         if (!realEntrySkillMd.startsWith(realEntry + path.sep)) {
           errors.push(`.claude-plugin/plugin.json skill SKILL.md escapes skill directory: ${entry}`);
         }
@@ -910,9 +935,11 @@ export function verifyRepo(repoRoot) {
     if (!Array.isArray(marketplace.plugins) || marketplace.plugins.length === 0) {
       errors.push(`.claude-plugin/marketplace.json must declare a non-empty "plugins" array`);
     } else {
+      const rootCanonicalId = canonicalFileId(root);
       const seenPluginNames = new Set();
-      const seenPluginSources = new Set();
+      const seenPluginSourceIds = new Set();
       let truthLinesEntry = null;
+      let truthLinesSourceId = null;
       for (const p of marketplace.plugins) {
         if (!isPlainObject(p) || typeof p.name !== 'string' || !p.name.trim()) {
           errors.push(`.claude-plugin/marketplace.json plugin entry must be an object with a non-empty "name"`);
@@ -934,11 +961,13 @@ export function verifyRepo(repoRoot) {
           if (!fs.existsSync(resolvedSource)) {
             errors.push(`.claude-plugin/marketplace.json plugin "${p.name}" source does not exist: ${p.source}`);
           } else {
-            const realSource = fs.realpathSync(resolvedSource);
-            if (seenPluginSources.has(realSource)) {
+            const realSource = fs.realpathSync.native(resolvedSource);
+            const sourceId = canonicalFileId(realSource);
+            if (seenPluginSourceIds.has(sourceId)) {
               errors.push(`.claude-plugin/marketplace.json contains duplicate plugin source target: ${p.source}`);
             }
-            seenPluginSources.add(realSource);
+            seenPluginSourceIds.add(sourceId);
+            if (p.name === 'truth-lines') truthLinesSourceId = sourceId;
             const sourcePluginJson = path.join(realSource, '.claude-plugin/plugin.json');
             if (
               (realSource !== root && !realSource.startsWith(root + path.sep)) ||
@@ -951,7 +980,13 @@ export function verifyRepo(repoRoot) {
               );
             } else {
               try {
-                const targetManifest = JSON.parse(fs.readFileSync(sourcePluginJson, 'utf8'));
+                const rawTargetManifest = fs.readFileSync(sourcePluginJson, 'utf8');
+                const targetRel = path.relative(root, sourcePluginJson).replace(/\\/g, '/');
+                if (sourceId !== rootCanonicalId) {
+                  checkPrivacyLeaks(targetRel, rawTargetManifest, errors);
+                  checkJsonDuplicateKeysAndPrivacy(targetRel, rawTargetManifest, errors);
+                }
+                const targetManifest = JSON.parse(rawTargetManifest);
                 if (!isPlainObject(targetManifest)) {
                   errors.push(`.claude-plugin/marketplace.json plugin "${p.name}" target plugin.json must be a JSON object`);
                 } else {
@@ -976,6 +1011,13 @@ export function verifyRepo(repoRoot) {
       }
       if (!truthLinesEntry) {
         errors.push(`.claude-plugin/marketplace.json must list a "truth-lines" plugin entry`);
+      } else {
+        if (truthLinesSourceId !== null && truthLinesSourceId !== rootCanonicalId) {
+          errors.push(`.claude-plugin/marketplace.json "truth-lines" entry must target the repository root plugin`);
+        }
+        if (plugin && typeof truthLinesEntry.version === 'string' && SEMVER_RE.test(truthLinesEntry.version) && truthLinesEntry.version !== plugin.version) {
+          errors.push(`Plugin version mismatch: root plugin.json (${plugin.version}) != marketplace.json (${truthLinesEntry.version})`);
+        }
       }
     }
   }
@@ -1282,20 +1324,23 @@ export function verifyRepo(repoRoot) {
     }
   }
 
-  // Validate required SKILL.md mode routing from the parsed AST link graph and designated Playbook table column
+  // Validate required SKILL.md mode routing from the parsed AST link graph and single designated Playbook table column
   if (realSkillMd && scanCache.has(realSkillMd)) {
     const skillEdges = skillGraph.get('SKILL.md') || new Set();
     const skillInfo = scanCache.get(realSkillMd);
-    const routeTable = skillInfo.tables.find(
+    const routeTables = skillInfo.tables.filter(
       t =>
         t.headerCells.some(h => /^mode$/i.test(h)) &&
         t.headerCells.some(h => /^playbook$/i.test(h))
     );
+    if (routeTables.length === 0) {
+      errors.push(`${SKILL_REL}/SKILL.md missing Mode/Playbook routing table`);
+    } else if (routeTables.length > 1) {
+      errors.push(`${SKILL_REL}/SKILL.md must not declare multiple Mode/Playbook routing tables`);
+    }
+    const routeTable = routeTables.length === 1 ? routeTables[0] : null;
     const modeColIdx = routeTable ? routeTable.headerCells.findIndex(h => /^mode$/i.test(h)) : -1;
     const playbookColIdx = routeTable ? routeTable.headerCells.findIndex(h => /^playbook$/i.test(h)) : -1;
-    if (!routeTable) {
-      errors.push(`${SKILL_REL}/SKILL.md missing Mode/Playbook routing table`);
-    }
     for (const [mode, expectedTarget] of REQUIRED_SKILL_ROUTES.entries()) {
       if (!skillEdges.has(expectedTarget)) {
         errors.push(`${SKILL_REL}/SKILL.md must link to ${expectedTarget}`);

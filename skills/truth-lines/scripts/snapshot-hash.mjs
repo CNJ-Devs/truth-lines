@@ -267,9 +267,20 @@ function readIndexEntries(realRepo) {
     const key = relBuf.toString('hex');
     if (meta.startsWith('160000 ')) {
       const sha = meta.split(' ')[1] || '';
-      gitlinks.set(key, { relBuf, expectedSha: sha });
+      gitlinks.set(key, { relBuf, expectedSha: sha, skipWorktree: false });
     } else {
       tracked.set(key, relBuf);
+    }
+  }
+  if (gitlinks.size > 0) {
+    const verboseRaw = git(realRepo, ['ls-files', '-v', '-z', '--', '.'], { encoding: null });
+    for (const entry of splitNulBuffers(verboseRaw)) {
+      if (entry.length >= 2 && entry[0] === 0x53 && entry[1] === 0x20) {
+        // 'S ' prefix denotes skip-worktree bit set in index
+        const key = entry.subarray(2).toString('hex');
+        const gl = gitlinks.get(key);
+        if (gl) gl.skipWorktree = true;
+      }
     }
   }
   return {
@@ -322,7 +333,7 @@ function hashScopedWorktree(hasher, prefix, realRepo, visited, currentHead = nul
 
   updateField(hasher, `${prefix}SUBMODULES`, String(gitlinks.length));
   let submoduleCount = gitlinks.length;
-  for (const { relBuf: subRelBuf, expectedSha } of gitlinks) {
+  for (const { relBuf: subRelBuf, expectedSha, skipWorktree: subSkipWorktree } of gitlinks) {
     updateField(hasher, `${prefix}SUB_PATH`, subRelBuf);
     const subAncestorCheck = inspectPathWithNoSymlinkAncestors(realRepoRootBuf, subRelBuf);
     if (subAncestorCheck.status === 'displaced_symlink') {
@@ -334,7 +345,7 @@ function hashScopedWorktree(hasher, prefix, realRepo, visited, currentHead = nul
     }
     if (subAncestorCheck.status === 'missing') {
       updateField(hasher, `${prefix}SUB_STATE`, 'MISSING');
-      dirty = true;
+      if (!subSkipWorktree) dirty = true;
       continue;
     }
     const subFullBuf = Buffer.concat([realRepoRootBuf, subRelBuf]);
@@ -344,7 +355,7 @@ function hashScopedWorktree(hasher, prefix, realRepo, visited, currentHead = nul
     } catch (err) {
       if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) {
         updateField(hasher, `${prefix}SUB_STATE`, 'MISSING');
-        dirty = true;
+        if (!subSkipWorktree) dirty = true;
         continue;
       }
       throw err;

@@ -12,7 +12,6 @@
   },
   "devDependencies": {
     "acorn": "^8.19.2",
-    "acorn-walk": "^8.3.5",
     "github-slugger": "^2.0.0",
     "mdast-util-from-markdown": "^2.1.0",
     "mdast-util-gfm": "^3.1.0",

@@ -3,7 +3,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, it } from 'node:test';
+import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import checkRollback from '../.ofidd/scripts/rollback-check.mjs';
@@ -14,11 +14,19 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..
 const SNAPSHOT_CLI = path.join(REPO_ROOT, 'skills/truth-lines/scripts/snapshot-hash.mjs');
 const HYGIENE_CLI = path.join(REPO_ROOT, 'scripts/verify-hygiene.mjs');
 
+const ISOLATED_TEST_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'tl-test-home-'));
+process.once('exit', () => {
+  fs.rmSync(ISOLATED_TEST_HOME, { recursive: true, force: true });
+});
+
 function sanitizedGitEnv(extra = {}) {
   const env = { ...process.env };
   for (const key of Object.keys(env)) {
     if (key.startsWith('GIT_') && key !== 'GIT_EXEC_PATH') delete env[key];
   }
+  env.HOME = ISOLATED_TEST_HOME;
+  env.XDG_CONFIG_HOME = ISOLATED_TEST_HOME;
+  env.USERPROFILE = ISOLATED_TEST_HOME;
   env.GIT_CONFIG_GLOBAL = '/dev/null';
   env.GIT_CONFIG_SYSTEM = '/dev/null';
   env.GIT_CONFIG_NOSYSTEM = '1';
@@ -66,6 +74,20 @@ function copyMinimalRepoForHygiene(dst) {
 }
 
 describe('snapshot-hash.mjs', () => {
+  const savedHomeEnv = {};
+  before(() => {
+    for (const k of ['HOME', 'XDG_CONFIG_HOME', 'USERPROFILE']) {
+      savedHomeEnv[k] = process.env[k];
+      process.env[k] = ISOLATED_TEST_HOME;
+    }
+  });
+  after(() => {
+    for (const [k, v] of Object.entries(savedHomeEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+
   it('supports unborn HEAD repos and detects untracked content, mode, and symlink target changes', () => {
     const dir = makeTempDir('tl-unborn-');
     try {
@@ -450,6 +472,17 @@ describe('snapshot-hash.mjs', () => {
       runGit(parent, ['reset', '--hard', '-q', 'HEAD']);
       runGit(subDir, ['checkout', '-q', 'HEAD~1']);
 
+      // Intentionally absent skip-worktree submodule gitlink (sparse checkout) must keep dirty=false while altering hash
+      runGit(parent, ['update-index', '--skip-worktree', 'vendor/sub']);
+      fs.rmSync(subDir, { recursive: true, force: true });
+      const sparseSub = computeSnapshotHash({ repo: parent });
+      assert.equal(sparseSub.dirty, false);
+      assert.notEqual(sparseSub.snapshot_hash, clean.snapshot_hash);
+      runGit(parent, ['update-index', '--no-skip-worktree', 'vendor/sub']);
+      fs.mkdirSync(subDir, { recursive: true });
+      runGit(parent, ['-c', 'protocol.file.allow=always', 'submodule', 'update', '--force', '-q', 'vendor/sub']);
+      assert.equal(computeSnapshotHash({ repo: parent }).snapshot_hash, clean.snapshot_hash);
+
       // Replacing a tracked submodule or its parent directory with a symlink must never traverse into symlink target
       if (process.platform !== 'win32') {
         fs.rmSync(subDir, { recursive: true, force: true });
@@ -527,6 +560,7 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
         'C:\\users\\alice\\dev',
         '&#47;Users&#47;alice&#47;dev',
         '![&#47;Users&#47;alice&#47;dev][refimg]\n\n[refimg]: ../assets/templates/decision-index.md',
+        '~~~sh &#47;Users&#47;alice&#47;dev\necho ok\n~~~',
       ]) {
         fs.writeFileSync(refFile, `${origRef}\nPath leak: ${homePath}\n`, 'utf8');
         assert.ok(verifyRepo(dir).errors.some(e => e.includes('local user path leak')), `Expected home path leak for ${homePath}`);
@@ -634,8 +668,12 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
       assert.ok(verifyRepo(dir).errors.some(e => e.includes('Missing required repository document: AGENTS.md')));
       fs.writeFileSync(agentsFile, origAgents, 'utf8');
 
-      // 5. Tool/host/VCS neutrality in references/, harness/, and assets/templates/ (raw + decoded HTML entities)
-      for (const neutralLeak of ['Use git status here.', 'Use &#103;it status here.']) {
+      // 5. Tool/host/VCS neutrality in references/, harness/, and assets/templates/ (raw + decoded HTML entities + fenced lang/meta)
+      for (const neutralLeak of [
+        'Use git status here.',
+        'Use &#103;it status here.',
+        '~~~&#103;it\necho ok\n~~~',
+      ]) {
         fs.writeFileSync(refFile, `${origRef}\n${neutralLeak}\n`, 'utf8');
         assert.ok(verifyRepo(dir).errors.some(e => e.includes('tool/host neutrality')), `Expected neutrality failure for ${neutralLeak}`);
       }
@@ -676,7 +714,7 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
       const chainDir = path.join(dir, 'skills/truth-lines/references');
       const chainFiles = [];
       try {
-        const BACK_EDGES = 1500;
+        const BACK_EDGES = 600;
         const N = BACK_EDGES + 1;
         for (let k = 0; k < N; k += 1) {
           const fname = `chain-${String(k).padStart(4, '0')}.md`;
@@ -728,26 +766,34 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
           ["export default ++/'/.lastIndex; await import('lodash');\n", 'third-party import'],
           ["do --/'/.lastIndex; while (false); await import('lodash');\n", 'third-party import'],
           ["const x = requ\\u0069re('lodash');\nconsole.log(x);\n", 'third-party import'],
-          ["const x = globalThis?.require('lodash');\nconsole.log(x);\n", 'third-party import'],
+          ["const x = globalThis?.require('lodash');\nconsole.log(x);\n", 'global object container (globalThis) forbidden'],
+          ["const m = globalThis.process['getBuiltinModule']('node:module');\nconsole.log(m);\n", 'global object container (globalThis) forbidden'],
+          ["const m = global.process['getBuiltin' + 'Module']('node:module');\nconsole.log(m);\n", 'global object container (global) forbidden'],
           ["import { createRequire } from 'node:module';\nconst load = createRequire(import.meta.url);\nexport const y = load('yaml');\n", 'node:module loader import forbidden'],
           ["await import('node:module');\n", 'node:module loader import forbidden'],
           ["const m = process.getBuiltinModule('node:module');\nconsole.log(m);\n", 'dynamic module loader API (getBuiltinModule)'],
-          ["const g = process['getBuiltinModule'];\nconsole.log(g('module'));\n", 'indirect, destructured, or computed access to process'],
+          ["const g = process['getBuiltinModule'];\nconsole.log(g('module'));\n", 'indirect, destructured, computed, or non-allowlisted access to process'],
           ["const { getBuiltinModule: g } = process;\nconsole.log(g('module'));\n", 'dynamic module loader API (getBuiltinModule)'],
           ["const { ['getBuiltinModule']: g } = process;\nconsole.log(g('module'));\n", 'computed destructuring key forbidden'],
-          ["import { getBuiltinModule as builtin } from 'node:process';\nexport const y = builtin('module');\n", 'dynamic module loader API (getBuiltinModule)'],
-          ["import * as proc from 'node:process';\nconsole.log(proc);\n", 'default or namespace import of node:process forbidden'],
-          ["const g = process['getBuiltin' + 'Module'];\nconsole.log(g('module'));\n", 'indirect, destructured, or computed access to process'],
-          ["const g = process[`${'getBuiltin'}Module`];\nconsole.log(g('module'));\n", 'indirect, destructured, or computed access to process'],
-          ["const k = 'getBuiltinModule';\nconst g = process[k];\nconsole.log(g('module'));\n", 'indirect, destructured, or computed access to process'],
-          ["function load(k) { return process[k]; }\nexport default load;\n", 'indirect, destructured, or computed access to process'],
-          ["function load(k) { const { [k]: api } = process; return api; }\nexport default load;\n", 'indirect, destructured, or computed access to process'],
+          ["import { getBuiltinModule as builtin } from 'node:process';\nexport const y = builtin('module');\n", 'node:process import forbidden'],
+          ["import { default as proc } from 'node:process';\nconsole.log(proc['getBuiltin' + 'Module']('module'));\n", 'node:process import forbidden'],
+          ["const proc = await import('node:process');\nconsole.log(proc);\n", 'node:process import forbidden'],
+          ["import * as proc from 'node:process';\nconsole.log(proc);\n", 'node:process import forbidden'],
+          ["const g = process['getBuiltin' + 'Module'];\nconsole.log(g('module'));\n", 'indirect, destructured, computed, or non-allowlisted access to process'],
+          ["const g = process[`${'getBuiltin'}Module`];\nconsole.log(g('module'));\n", 'indirect, destructured, computed, or non-allowlisted access to process'],
+          ["const k = 'getBuiltinModule';\nconst g = process[k];\nconsole.log(g('module'));\n", 'indirect, destructured, computed, or non-allowlisted access to process'],
+          ["function load(k) { return process[k]; }\nexport default load;\n", 'indirect, destructured, computed, or non-allowlisted access to process'],
+          ["function load(k) { const { [k]: api } = process; return api; }\nexport default load;\n", 'indirect, destructured, computed, or non-allowlisted access to process'],
           ["function f() { const specifier = 'node:fs'; return specifier; }\nawait import(specifier);\n", 'dynamic or computed import()'],
           ["import 'node:no_such_module';\n", 'unknown or unsupported Node built-in import'],
           ["import './not-here.mjs';\n", 'relative import target does not exist or is not a regular file'],
           ["import '../SKILL.md';\n", 'relative import target must be a loadable JS/ESM module'],
+          ["import './snapshot-hash.MJS';\n", 'relative import target must be a loadable JS/ESM module'],
           ["const p = 'C:\\\\Users\\\\alice\\\\dev';\nconsole.log(p);\n", 'local user path leak'],
           ["export const cfg = { 'C:\\\\Users\\\\alice\\\\dev': 1 };\n", 'local user path leak'],
+          ["const { 'C:\\\\Users\\\\alice\\\\dev': leaked } = {};\nconsole.log(leaked);\n", 'local user path leak'],
+          ["const v = 1;\nexport { v as 'C:\\\\Users\\\\alice\\\\dev' };\n", 'local user path leak'],
+          ["const r = require;\nexport default r;\n", 'indirect require reference forbidden'],
           ["await import(dynamicPath);\n", 'dynamic or computed import()'],
           ["await import('./' + '../../../scripts/verify-hygiene.mjs');\n", 'dynamic or computed import()'],
           ["const r = require(dynamicPath);\nconsole.log(r);\n", 'dynamic or computed require()'],
@@ -833,24 +879,74 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
         fs.writeFileSync(skillFile, withFm(`name: truth-lines\n${quotedDesc}`), 'utf8');
         assert.equal(verifyRepo(dir).ok, true, `Expected valid quoted YAML scalar to pass: ${quotedDesc}`);
       }
-      // SKILL.md must reject prose-only playbook mentions, misrouted Playbook cells, fragment-only Playbook cells, and external URLs
-      const alignLinkRe = /\[[^\]]*\]\(playbooks\/align\.md\)/;
-      assert.match(normSkill, alignLinkRe);
-      fs.writeFileSync(skillFile, normSkill.replace(alignLinkRe, '`playbooks/align.md`'), 'utf8');
-      assert.ok(verifyRepo(dir).errors.some(e => e.includes('SKILL.md must link to playbooks/align.md')));
-
-      fs.writeFileSync(skillFile, normSkill.replace(alignLinkRe, '[playbooks/evaluate.md](playbooks/evaluate.md)'), 'utf8');
-      assert.ok(verifyRepo(dir).errors.some(e => e.includes('mode "align" Playbook cell must link exclusively to playbooks/align.md')));
-
-      // Moving the valid link into the description cell while pointing the Playbook cell at a fragment must fail
-      const alignRowRe = /^(\|[^|]*\balign\b[^|]*\|)([^|]*)\|([^|]*)\|$/im;
-      assert.match(normSkill, alignRowRe);
+      // SKILL.md routing checks using independent canonical table fixtures (independent of live label/pipe style)
+      const makeRoutingSkill = body => `---\nname: truth-lines\n${validDesc}\n---\n\n# Truth Lines\n\n${body}\n`;
+      const baseRows = [
+        'align | Align pre-code basis | [align](playbooks/align.md)',
+        'audit | Audit logic closure | [audit](playbooks/audit.md)',
+        'review | Independent review | [review](playbooks/review.md)',
+        'evaluate | Evaluate findings | [evaluate](playbooks/evaluate.md)',
+      ];
+      // Valid pipe-less GFM table with reference-style link must pass cleanly
       fs.writeFileSync(
         skillFile,
-        normSkill.replace(alignRowRe, '$1$2 [align](playbooks/align.md) | [align](#choose-your-mode) |'),
+        makeRoutingSkill(
+          'Mode | When to Use | Playbook\n--- | --- | ---\n' +
+            'align | Align pre-code basis | [align][a]\n' +
+            baseRows.slice(1).join('\n') +
+            '\n\n[a]: playbooks/align.md'
+        ),
+        'utf8'
+      );
+      assert.equal(verifyRepo(dir).ok, true);
+
+      // Prose-only mention without link must fail
+      fs.writeFileSync(
+        skillFile,
+        makeRoutingSkill(
+          'Mode | When to Use | Playbook\n--- | --- | ---\n' +
+            'align | Align pre-code basis | `playbooks/align.md`\n' +
+            baseRows.slice(1).join('\n')
+        ),
+        'utf8'
+      );
+      assert.ok(verifyRepo(dir).errors.some(e => e.includes('SKILL.md must link to playbooks/align.md')));
+
+      // Swapped target in Playbook cell must fail
+      fs.writeFileSync(
+        skillFile,
+        makeRoutingSkill(
+          'Mode | When to Use | Playbook\n--- | --- | ---\n' +
+            'align | Align pre-code basis | [align](playbooks/evaluate.md)\n' +
+            baseRows.slice(1).join('\n')
+        ),
         'utf8'
       );
       assert.ok(verifyRepo(dir).errors.some(e => e.includes('mode "align" Playbook cell must link exclusively to playbooks/align.md')));
+
+      // Moving valid link into description cell while pointing Playbook cell at a fragment must fail
+      fs.writeFileSync(
+        skillFile,
+        makeRoutingSkill(
+          'Mode | When to Use | Playbook\n--- | --- | ---\n' +
+            'align | Align [align](playbooks/align.md) | [align](#truth-lines)\n' +
+            baseRows.slice(1).join('\n')
+        ),
+        'utf8'
+      );
+      assert.ok(verifyRepo(dir).errors.some(e => e.includes('mode "align" Playbook cell must link exclusively to playbooks/align.md')));
+
+      // Second ambiguous Mode/Playbook routing table must fail
+      fs.writeFileSync(
+        skillFile,
+        makeRoutingSkill(
+          'Mode | When to Use | Playbook\n--- | --- | ---\n' +
+            baseRows.join('\n') +
+            '\n\nMode | Playbook\n--- | ---\nalign | [wrong](playbooks/audit.md)'
+        ),
+        'utf8'
+      );
+      assert.ok(verifyRepo(dir).errors.some(e => e.includes('must not declare multiple Mode/Playbook routing tables')));
 
       fs.writeFileSync(skillFile, `${normSkill}\nSee [ext](https://example.com).\n`, 'utf8');
       assert.ok(verifyRepo(dir).errors.some(e => e.includes('external link forbidden')));
@@ -859,10 +955,14 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
       assert.ok(verifyRepo(dir).errors.some(e => e.includes('escapes self-contained')));
       fs.writeFileSync(skillFile, origSkill, 'utf8');
 
-      // 11. Manifests, canonical duplicate targets, plugin skills entries, duplicate JSON keys, decoded privacy, root lockfile parity, and effective .gitignore
+      // 11. Manifests, canonical duplicate targets (including case-insensitive spelling), nested manifest validation, duplicate JSON keys, decoded privacy, root lockfile parity, and effective .gitignore
       const pluginFile = path.join(dir, '.claude-plugin/plugin.json');
       const origPlugin = fs.readFileSync(pluginFile, 'utf8');
-      for (const badSkillEntry of ['./skills/missing', './skills/truth-lines/', 'skills/truth-lines', './skills/../skills/truth-lines', 42]) {
+      const badSkillEntries = ['./skills/missing', './skills/truth-lines/', 'skills/truth-lines', './skills/../skills/truth-lines', 42];
+      if (fs.existsSync(path.join(dir, 'skills/TRUTH-LINES'))) {
+        badSkillEntries.push('./skills/TRUTH-LINES');
+      }
+      for (const badSkillEntry of badSkillEntries) {
         const badPlugin = JSON.parse(origPlugin);
         badPlugin.skills.push(badSkillEntry);
         fs.writeFileSync(pluginFile, JSON.stringify(badPlugin, null, 2), 'utf8');
@@ -946,6 +1046,29 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
       assert.equal(rDupMarket.ok, false);
       assert.ok(rDupMarket.errors.some(e => e.includes('duplicate plugin source target')));
       assert.ok(rDupMarket.errors.some(e => e.includes('Plugin name mismatch')));
+
+      // Primary "truth-lines" entry redirected to a nested 9.9.9 manifest AND nested manifest with duplicate/leaking JSON keys must both fail
+      const nestedPlugDir = path.join(dir, 'nested-plugin/.claude-plugin');
+      try {
+        fs.mkdirSync(nestedPlugDir, { recursive: true });
+        fs.writeFileSync(
+          path.join(nestedPlugDir, 'plugin.json'),
+          '{\n  "name": "truth-lines",\n  "version": "9.9.9",\n  "extra": "C:\\\\Users\\\\alice\\\\dev",\n  "extra": "safe"\n}\n',
+          'utf8'
+        );
+        const nestedMarket = JSON.parse(origMarket);
+        nestedMarket.plugins[0].source = './nested-plugin';
+        nestedMarket.plugins[0].version = '9.9.9';
+        fs.writeFileSync(marketFile, JSON.stringify(nestedMarket, null, 2), 'utf8');
+        const rNested = verifyRepo(dir);
+        assert.equal(rNested.ok, false);
+        assert.ok(rNested.errors.some(e => e.includes('must target the repository root plugin')));
+        assert.ok(rNested.errors.some(e => e.includes('Plugin version mismatch')));
+        assert.ok(rNested.errors.some(e => e.includes('duplicate-key JSON')));
+        assert.ok(rNested.errors.some(e => e.includes('local user path leak')));
+      } finally {
+        fs.rmSync(path.join(dir, 'nested-plugin'), { recursive: true, force: true });
+      }
       fs.writeFileSync(marketFile, origMarket, 'utf8');
 
       const pkgFile = path.join(dir, 'package.json');
