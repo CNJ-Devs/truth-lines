@@ -74,9 +74,12 @@ const LOADABLE_MODULE_EXT_RE = /\.(?:mjs|js|cjs)$/;
 const SEMVER_RE =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 const NEUTRAL_LAYER_FORBIDDEN_RE =
-  /\b(ofidd|trust-gates|marshai|visel|codex|claude|github|gitlab|git|snapshot-hash\.mjs)\b/i;
+  /\b(ofidd|trust-gates|marshai|visel|codex|claude|github|gitlab|git|snapshot-hash\.mjs|resolve-state\.mjs)\b/i;
+const HARNESS_FORBIDDEN_RE =
+  /\b(ofidd|trust-gates|marshai|visel|codex|claude|github|gitlab|snapshot-hash\.mjs|resolve-state\.mjs)\b/i;
 // Case-sensitive so normal English words like "head-of-line" do not false-positive
 const NEUTRAL_LAYER_CASE_SENSITIVE_RE = /\bHEAD\b/;
+const REQUIRED_SKILL_GITIGNORE_ENTRIES = Object.freeze(['*.local.*', 'prep/', 'runtime/']);
 const SKILL_WIDE_FORBIDDEN_RE =
   /\b(iplex|ipscout|ipvise|upfledge|AskUserQuestion|request_user_input_async|clock\.sleep|CLAUDE\.md)\b/i;
 // Catch macOS (/Users/<name>), Linux (/home/<name>), and Windows (C:\Users\<name>) home paths
@@ -213,7 +216,7 @@ function classifySkillLayer(relFromSkill) {
   if (/^playbooks\/[^/]+\.md$/.test(relFromSkill)) return 'playbooks';
   if (/^harness\/[^/]+\.md$/.test(relFromSkill)) return 'harness';
   if (/^references\/[^/]+\.md$/.test(relFromSkill)) return 'references';
-  if (/^assets\/templates\/[^/]+\.md$/.test(relFromSkill)) return 'templates';
+  if (/^assets\/templates\/(?:[^/]+\.md|truth-lines\.gitignore)$/.test(relFromSkill)) return 'templates';
   if (/^scripts\/[^/]+\.mjs$/.test(relFromSkill)) return 'scripts';
   return 'other';
 }
@@ -1181,6 +1184,32 @@ export function verifyRepo(repoRoot) {
         errors.push(`Missing required playbook: ${SKILL_REL}/${expectedTarget}`);
       }
     }
+    // Validate required truth-lines.gitignore template
+    const tplGiAbs = path.join(skillRoot, 'assets/templates/truth-lines.gitignore');
+    const tplGiRel = `${SKILL_REL}/assets/templates/truth-lines.gitignore`;
+    if (!fs.existsSync(tplGiAbs) || !isContainedRegularFile(realSkillRoot, tplGiAbs)) {
+      errors.push(`Missing or unsafe required template: ${tplGiRel}`);
+    } else {
+      const giRaw = fs.readFileSync(tplGiAbs, 'utf8');
+      if (giRaw.startsWith('\uFEFF')) {
+        errors.push(`${tplGiRel}:1: UTF-8 BOM (\\uFEFF) is not allowed`);
+      }
+      checkPrivacyLeaks(tplGiRel, giRaw, errors);
+      const giLines = giRaw
+        .replace(/^\uFEFF/, '')
+        .split(/\r?\n/)
+        .map(l => l.trim())
+        .filter(l => l && !l.startsWith('#'));
+      const missingEntries = REQUIRED_SKILL_GITIGNORE_ENTRIES.filter(req => !giLines.includes(req));
+      const negatedEntries = giLines.filter(
+        l => l.startsWith('!') && REQUIRED_SKILL_GITIGNORE_ENTRIES.some(req => l.slice(1) === req)
+      );
+      if (missingEntries.length > 0 || negatedEntries.length > 0) {
+        errors.push(
+          `${tplGiRel}: missing or negated required entries (${[...missingEntries, ...negatedEntries].join(', ')})`
+        );
+      }
+    }
   }
 
   // 4. Markdown AST scanning (mdast + GFM + github-slugger): links, anchors, 3-line headers, DAG, neutrality
@@ -1274,13 +1303,14 @@ export function verifyRepo(repoRoot) {
       }
     }
 
-    // Strict tool/host/VCS neutrality check on references/, harness/, and assets/templates/ (raw + decoded AST text)
+    // Strict neutrality checks: references/ & templates/ are fully tool/host/VCS-neutral;
+    // harness/ is strictly vendor/host/framework-neutral (allowing Git worktree/.gitignore contracts).
     if (srcLayer === 'references' || srcLayer === 'harness' || srcLayer === 'templates') {
-      let neutralMatch =
-        info.raw.match(NEUTRAL_LAYER_FORBIDDEN_RE) || info.raw.match(NEUTRAL_LAYER_CASE_SENSITIVE_RE);
+      const forbiddenRe = srcLayer === 'harness' ? HARNESS_FORBIDDEN_RE : NEUTRAL_LAYER_FORBIDDEN_RE;
+      let neutralMatch = info.raw.match(forbiddenRe) || info.raw.match(NEUTRAL_LAYER_CASE_SENSITIVE_RE);
       if (!neutralMatch) {
         for (const text of info.decodedTexts) {
-          neutralMatch = text.match(NEUTRAL_LAYER_FORBIDDEN_RE) || text.match(NEUTRAL_LAYER_CASE_SENSITIVE_RE);
+          neutralMatch = text.match(forbiddenRe) || text.match(NEUTRAL_LAYER_CASE_SENSITIVE_RE);
           if (neutralMatch) break;
         }
       }

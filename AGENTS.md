@@ -13,10 +13,10 @@ This repository is the canonical source of `truth-lines`. For pre-code alignment
 ## Repository Invariants
 
 1. **Single-Owner Specs (One-Way DAG)**:
-   - `skills/truth-lines/assets/templates/` owns optional lightweight templates (zero relative outgoing links).
+   - `skills/truth-lines/assets/templates/` owns optional lightweight templates (`*.md` and `truth-lines.gitignore`, zero relative outgoing links).
    - `skills/truth-lines/scripts/` owns zero-dependency Node >= 20 deterministic helpers (no rule prose).
-   - `skills/truth-lines/references/*.md` owns pure, tool-, host-, stack-, and workflow-neutral methodology, linking only to `references/` or `assets/templates/` (never referencing `harness/`, `playbooks/`, `scripts/`, or specific external tools).
-   - `skills/truth-lines/harness/*.md` owns tool-neutral engineering runtime contracts (reviewer isolation, snapshot validity, re-green gate precondition, repository rule extensions, untracked workspace boundary), linking only to `harness/`, `references/`, or `assets/templates/`.
+   - `skills/truth-lines/references/*.md` owns pure, tool-, host-, stack-, and VCS-neutral methodology, linking only to `references/` or `assets/templates/` (never referencing `harness/`, `playbooks/`, `scripts/`, or specific external tools).
+   - `skills/truth-lines/harness/*.md` owns vendor-, host-, and framework-neutral engineering runtime contracts (reviewer isolation, snapshot/input binding, re-green gate precondition, unified in-repo/external `<state-root>`, `rules.md` integrity, and `prep/`/`runtime/` boundaries), linking only to `harness/`, `references/`, or `assets/templates/`.
    - `skills/truth-lines/playbooks/*.md` owns thin execution workflows (`align`, `audit`, `review`, `evaluate`), linking only to `playbooks/`, `harness/`, `references/`, `assets/templates/`, or `scripts/` (acyclic, never linking upward to `SKILL.md` or duplicating rules from `references/` or `harness/`).
    - `skills/truth-lines/SKILL.md` is the self-contained top-level routing entrypoint (zero links outside `skills/truth-lines/`).
 2. **Portable Self-Contained Skill**: `skills/truth-lines/` (including `skills/truth-lines/scripts/`) is distributed directly to downstream repositories without running `npm install`, so files under `skills/truth-lines/` must use only Node >= 20 built-ins and must not depend on this repository's `.ofidd/` files, `trust-gates.json`, or root `package.json`. Root `package.json` `devDependencies` exist solely for this repository's local and CI verification scripts (`scripts/verify-hygiene.mjs`); runtime `dependencies` in root `package.json` are forbidden.

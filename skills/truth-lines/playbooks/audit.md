@@ -1,13 +1,14 @@
 # `audit` — Two-Stage No-Invention Logic-Closure Audit *(Optional, Pre-Code)*
 
-Load [Logic-Closure Audit](../references/logic-closure-audit.md), [Pre-Code Basis Practice](../references/basis-practice.md), and [Review Runtime Contracts](../harness/review-runtime.md).
+Load [Logic-Closure Audit](../references/logic-closure-audit.md), [Pre-Code Basis Practice](../references/basis-practice.md), and [Workspace & State-Root Contracts](../harness/workspace-state.md).
 
 Goal: Stress-test pre-code alignment materials (Functional Spec, Tech Plan, UI/UX Anchor, or any confirmed design draft) before coding to uncover missing rules, cross-dimension contradictions, and combinatorial logic deadlocks — asking the responsible owner on every unresolved gap without inventing rules.
 
 ## Workflow
 
 1. **Ground Against Primary Sources & Live Code**
-   - Read the complete primary alignment material(s) directly (never summaries), any active repository rules per [Review Runtime §4](../harness/review-runtime.md#4-repository-local-rule-extensions--non-overreach), and the relevant live code, schemas, and callers.
+   - Run [`resolve-state.mjs`](../scripts/resolve-state.mjs) read-only (`node <truth-lines-skill-dir>/scripts/resolve-state.mjs --repo <target> [--in-repo | --external] [--external-dir <dir>] [--remote <name>]`) to confirm `state: "ready"` and discover any active `rules.md` (and linked rule docs) per [Workspace & State-Root Contracts §3](../harness/workspace-state.md#3-repository-local-rule-extensions-rulesmd--non-overreach).
+   - Read the complete primary alignment material(s) directly (never summaries), active repository rules, and the relevant live code, schemas, and callers.
    - Identify which dimension rubrics apply (Functional Spec, Tech Plan, UI/UX Anchor, and Cross-Dimension Consistency when 2+ dimensions are present).
 
 2. **Run Stage 1 — Structural Completeness & Rule Inventory**

@@ -14,7 +14,7 @@ description: >-
 
 Guard the white-box half that black-box tests and deterministic gates alone cannot see: establish unambiguous design and logic lines before coding, then independently verify that code, schemas/configs, and normative docs remain logically sound and faithful to those lines without blind sycophancy or scope drift.
 
-Works **completely standalone** in any repository with zero external framework dependency, and composes cleanly alongside deterministic gate runners and repository governance frameworks. Cloud PR bot orchestration, background PR polling daemons, and team-level approval policies stay strictly outside `truth-lines`.
+Works **completely standalone** in any repository with zero required configuration files — supporting both default in-repo state (`.truth-lines/`) and symmetrical zero-footprint external workspaces (`TRUTH_LINES_HOME` / `$XDG_CONFIG_HOME/truth-lines`) per [harness/workspace-state.md](harness/workspace-state.md) — and composes cleanly alongside deterministic gate runners and repository governance frameworks (including external-mode workflows with zero target-repository footprint). Cloud PR bot orchestration, background PR polling daemons, and team-level approval policies stay strictly outside `truth-lines`.
 
 ## Four Operating Principles
 
