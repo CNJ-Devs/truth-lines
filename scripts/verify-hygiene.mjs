@@ -80,11 +80,17 @@ const HARNESS_FORBIDDEN_RE =
 const TEMPLATE_GITIGNORE_FORBIDDEN_RE =
   /\b(ofidd|trust-gates|marshai|visel|codex|claude|github|gitlab|snapshot-hash\.mjs|resolve-state\.mjs|SKILL\.md)\b|\b(?:playbooks|harness|scripts)\/[A-Za-z0-9._-]+/i;
 // Case-sensitive VCS HEAD detector that allows neutral HTTP HEAD usage and lowercase English words
+const HTTP_OTHER_METHOD_RE = '(?:GET|POST|PUT|PATCH|DELETE|OPTIONS|TRACE|CONNECT)';
+const HTTP_SEP_RE = '(?:\\s*/\\s*|\\s*,\\s*(?:or\\s+|and\\s+)?|\\s+(?:or|and)\\s+)';
+const HTTP_HEAD_SAFE_RE = new RegExp(
+  `\\b(?:HTTP(?:/\\d(?:\\.\\d)?)?\\s+HEAD` +
+    `|HEAD\\s+(?:requests?|methods?|verbs?|endpoints?|probes?|responses?|calls?|checks?|handlers?)` +
+    `|${HTTP_OTHER_METHOD_RE}(?:${HTTP_SEP_RE}${HTTP_OTHER_METHOD_RE})*${HTTP_SEP_RE}HEAD` +
+    `|HEAD${HTTP_SEP_RE}${HTTP_OTHER_METHOD_RE})\\b`,
+  'g'
+);
 function findVcsHeadMatch(text) {
-  const scrubbed = String(text ?? '').replace(
-    /\b(?:HTTP(?:\/\d(?:\.\d)?)?\s+HEAD|HEAD\s+(?:requests?|methods?|verbs?|endpoints?|probes?|responses?))\b/g,
-    ' '
-  );
+  const scrubbed = String(text ?? '').replace(HTTP_HEAD_SAFE_RE, ' ');
   return scrubbed.match(/\bHEAD\b/);
 }
 function stripTrailingUnescapedSpaces(line) {
@@ -544,13 +550,23 @@ function checkJsonDuplicateKeysAndPrivacy(rel, raw, errors, { localPathsOnly = f
 function buildSanitizedGitEnv() {
   const env = { ...process.env };
   for (const key of Object.keys(env)) {
-    if (key.startsWith('GIT_') && key !== 'GIT_EXEC_PATH') delete env[key];
+    const upper = key.toUpperCase();
+    if (
+      (upper.startsWith('GIT_') && upper !== 'GIT_EXEC_PATH') ||
+      upper === 'LANGUAGE' ||
+      upper === 'LANG' ||
+      upper.startsWith('LC_')
+    ) {
+      delete env[key];
+    }
   }
   env.GIT_CONFIG_GLOBAL = '/dev/null';
   env.GIT_CONFIG_SYSTEM = '/dev/null';
   env.GIT_CONFIG_NOSYSTEM = '1';
   env.GIT_ATTR_NOSYSTEM = '1';
   env.GIT_OPTIONAL_LOCKS = '0';
+  env.LC_ALL = 'C';
+  env.LANG = 'C';
   return env;
 }
 
@@ -659,6 +675,7 @@ function parseMarkdownPure(mdBody) {
   const htmlLines = [];
   const emptyLinkLines = [];
   const decodedTexts = [];
+  const contextTexts = [];
   const seenLinks = new Set();
   const addLink = (relLine, href) => {
     const linkKey = `${relLine}\0${href}`;
@@ -704,6 +721,9 @@ function parseMarkdownPure(mdBody) {
     const relLine = node.position?.start?.line || 1;
     if (node.type === 'heading') {
       anchors.add(slugger.slug(mdastToString(node, { includeImageAlt: false })));
+      contextTexts.push(mdastToString(node));
+    } else if (node.type === 'paragraph' || node.type === 'tableCell') {
+      contextTexts.push(mdastToString(node));
     } else if (node.type === 'table' && Array.isArray(node.children) && node.children.length > 0) {
       const headerRow = node.children[0];
       const headerCells = Array.isArray(headerRow.children)
@@ -726,17 +746,43 @@ function parseMarkdownPure(mdBody) {
       } else {
         addLink(relLine, node.url);
         decodedTexts.push(node.url);
+        contextTexts.push(node.url);
         const decUrl = safeDecode(node.url);
-        if (decUrl.ok && decUrl.value !== node.url) decodedTexts.push(decUrl.value);
+        if (decUrl.ok && decUrl.value !== node.url) {
+          decodedTexts.push(decUrl.value);
+          contextTexts.push(decUrl.value);
+        }
       }
-      if (typeof node.title === 'string') decodedTexts.push(node.title);
-      if (typeof node.alt === 'string') decodedTexts.push(node.alt);
+      if (typeof node.title === 'string') {
+        decodedTexts.push(node.title);
+        contextTexts.push(node.title);
+      }
+      if (typeof node.alt === 'string') {
+        decodedTexts.push(node.alt);
+        contextTexts.push(node.alt);
+      }
+      if (typeof node.label === 'string') {
+        decodedTexts.push(node.label);
+        contextTexts.push(node.label);
+      }
     } else if (node.type === 'imageReference') {
-      if (typeof node.alt === 'string') decodedTexts.push(node.alt);
+      if (typeof node.alt === 'string') {
+        decodedTexts.push(node.alt);
+        contextTexts.push(node.alt);
+      }
     } else if (node.type === 'code') {
-      if (typeof node.lang === 'string') decodedTexts.push(node.lang);
-      if (typeof node.meta === 'string') decodedTexts.push(node.meta);
-      if (typeof node.value === 'string') decodedTexts.push(node.value);
+      if (typeof node.lang === 'string') {
+        decodedTexts.push(node.lang);
+        contextTexts.push(node.lang);
+      }
+      if (typeof node.meta === 'string') {
+        decodedTexts.push(node.meta);
+        contextTexts.push(node.meta);
+      }
+      if (typeof node.value === 'string') {
+        decodedTexts.push(node.value);
+        contextTexts.push(node.value);
+      }
     } else if (
       (node.type === 'text' || node.type === 'inlineCode') &&
       typeof node.value === 'string'
@@ -750,7 +796,7 @@ function parseMarkdownPure(mdBody) {
     }
   }
 
-  const parsed = { anchors, links, tables, htmlLines, emptyLinkLines, decodedTexts };
+  const parsed = { anchors, links, tables, htmlLines, emptyLinkLines, decodedTexts, contextTexts };
   if (MD_PARSE_CACHE.size >= MAX_MD_CACHE_ENTRIES) MD_PARSE_CACHE.clear();
   MD_PARSE_CACHE.set(key, parsed);
   return parsed;
@@ -1360,6 +1406,7 @@ export function verifyRepo(repoRoot) {
       links,
       tables: parsed.tables,
       decodedTexts: parsed.decodedTexts,
+      contextTexts: parsed.contextTexts,
     };
     scanCache.set(realAbs, info);
     return info;
@@ -1400,10 +1447,16 @@ export function verifyRepo(repoRoot) {
     // harness/ is strictly vendor/host/framework-neutral (allowing Git worktree/.gitignore contracts).
     if (srcLayer === 'references' || srcLayer === 'harness' || srcLayer === 'templates') {
       const forbiddenRe = srcLayer === 'harness' ? HARNESS_FORBIDDEN_RE : NEUTRAL_LAYER_FORBIDDEN_RE;
-      let neutralMatch = info.raw.match(forbiddenRe) || findVcsHeadMatch(info.raw);
+      let neutralMatch = info.raw.match(forbiddenRe);
       if (!neutralMatch) {
         for (const text of info.decodedTexts) {
-          neutralMatch = text.match(forbiddenRe) || findVcsHeadMatch(text);
+          neutralMatch = text.match(forbiddenRe);
+          if (neutralMatch) break;
+        }
+      }
+      if (!neutralMatch) {
+        for (const ctxText of info.contextTexts) {
+          neutralMatch = findVcsHeadMatch(ctxText);
           if (neutralMatch) break;
         }
       }

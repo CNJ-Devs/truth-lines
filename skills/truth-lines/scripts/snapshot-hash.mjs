@@ -19,9 +19,19 @@ const SAFE_GIT_CONFIG = [
 function buildSanitizedGitEnv() {
   const env = { ...process.env };
   for (const key of Object.keys(env)) {
-    if (key.startsWith('GIT_') && key !== 'GIT_EXEC_PATH') delete env[key];
+    const upper = key.toUpperCase();
+    if (
+      (upper.startsWith('GIT_') && upper !== 'GIT_EXEC_PATH') ||
+      upper === 'LANGUAGE' ||
+      upper === 'LANG' ||
+      upper.startsWith('LC_')
+    ) {
+      delete env[key];
+    }
   }
   env.GIT_OPTIONAL_LOCKS = '0';
+  env.LC_ALL = 'C';
+  env.LANG = 'C';
   return env;
 }
 
@@ -418,11 +428,16 @@ export function computeSnapshotHash({ repo = '.', base = null } = {}) {
   if (typeof repo !== 'string' || repo.trim() === '') {
     throw new Error('Invalid --repo argument: must be a non-empty directory path');
   }
-  const absRepo = path.resolve(repo);
-  if (!fs.existsSync(absRepo) || !fs.statSync(absRepo).isDirectory()) {
-    throw new Error(`Repository path is not an existing directory: ${absRepo}`);
+  let repoStat;
+  try {
+    repoStat = fs.statSync(repo);
+  } catch {
+    throw new Error(`Repository path is not an existing directory: ${repo}`);
   }
-  const realRepo = fs.realpathSync.native(absRepo);
+  if (!repoStat.isDirectory()) {
+    throw new Error(`Repository path is not an existing directory: ${repo}`);
+  }
+  const realRepo = fs.realpathSync.native(repo);
 
   const inside = git(realRepo, ['rev-parse', '--is-inside-work-tree'], { allowFailure: true });
   if (!inside || inside.trim() !== 'true') {
