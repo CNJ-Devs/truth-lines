@@ -2444,5 +2444,60 @@ describe('resolve-state.mjs (unified <state-root>, external zero-footprint, rule
     assert.equal(unsafeExtRes.state, 'broken');
     assert.equal(unsafeExtRes.external.safety.safe, false);
     assert.equal(unsafeExtRes.external.safety.reason, 'unsafe_external_dir');
+
+    // 8. Broken .git/ or dangling .git symlink nested inside a VALID enclosing Git repository must fail closed (never inherit parent repo)
+    const outerRepo = path.join(base, 'outer-valid-repo');
+    fs.mkdirSync(outerRepo, { recursive: true });
+    initGitRepo(outerRepo);
+    const validSub = path.join(outerRepo, 'packages/app');
+    fs.mkdirSync(validSub, { recursive: true });
+    const validSubRes = resolveState({ repoDir: validSub, env, homeDir: base });
+    assert.equal(validSubRes.state, 'ready', validSubRes.reasons.join('; '));
+    assert.equal(validSubRes.repo.gitTop, fs.realpathSync.native(outerRepo));
+
+    const validNestedRepo = path.join(outerRepo, 'nested-valid');
+    fs.mkdirSync(validNestedRepo, { recursive: true });
+    initGitRepo(validNestedRepo);
+    const validNestedRes = resolveState({ repoDir: validNestedRepo, env, homeDir: base });
+    assert.equal(validNestedRes.state, 'ready', validNestedRes.reasons.join('; '));
+    assert.equal(validNestedRes.repo.gitTop, fs.realpathSync.native(validNestedRepo));
+
+    const nestedEmptyGit = path.join(outerRepo, 'nested-empty-git');
+    const nestedEmptySrc = path.join(nestedEmptyGit, 'src');
+    fs.mkdirSync(path.join(nestedEmptyGit, '.git'), { recursive: true });
+    fs.mkdirSync(nestedEmptySrc, { recursive: true });
+    for (const target of [nestedEmptyGit, nestedEmptySrc]) {
+      for (const external of [false, true]) {
+        const res = resolveState({ repoDir: target, external, env, homeDir: base });
+        assert.equal(res.state, 'broken', `Expected broken for nested empty .git/ inside valid parent (${target}, external=${external})`);
+        assert.ok(res.reasons.some(r => /Corrupt or unreadable Git metadata/i.test(r)), res.reasons.join('; '));
+      }
+    }
+
+    const nestedCorruptHead = path.join(outerRepo, 'nested-corrupt-head');
+    fs.mkdirSync(path.join(nestedCorruptHead, '.git/objects'), { recursive: true });
+    fs.mkdirSync(path.join(nestedCorruptHead, '.git/refs'), { recursive: true });
+    fs.writeFileSync(path.join(nestedCorruptHead, '.git/HEAD'), 'garbage\n', 'utf8');
+    const nestedCorruptRes = resolveState({ repoDir: nestedCorruptHead, external: true, env, homeDir: base });
+    assert.equal(nestedCorruptRes.state, 'broken');
+    assert.ok(nestedCorruptRes.reasons.some(r => /Corrupt or unreadable Git metadata/i.test(r)), nestedCorruptRes.reasons.join('; '));
+
+    if (process.platform !== 'win32') {
+      const nestedSymGit = path.join(outerRepo, 'nested-dangling-sym');
+      const nestedSymSrc = path.join(nestedSymGit, 'src');
+      fs.mkdirSync(nestedSymSrc, { recursive: true });
+      fs.symlinkSync(path.join(base, 'missing-nested-git'), path.join(nestedSymGit, '.git'));
+      const nestedSymRes = resolveState({ repoDir: nestedSymSrc, env, homeDir: base });
+      assert.equal(nestedSymRes.state, 'broken');
+      assert.ok(nestedSymRes.reasons.some(r => /Corrupt or unreadable Git metadata/i.test(r)), nestedSymRes.reasons.join('; '));
+    }
+
+    // External workspace placed under broken nested .git inside an unrelated enclosing Git repo must fail closed
+    const extUnderNestedBroken = path.join(nestedEmptyGit, 'ext-ws');
+    fs.mkdirSync(extUnderNestedBroken, { recursive: true });
+    const unsafeNestedExt = resolveState({ repoDir: validRepo, externalDir: extUnderNestedBroken, env, homeDir: base });
+    assert.equal(unsafeNestedExt.state, 'broken');
+    assert.equal(unsafeNestedExt.external.safety.safe, false);
+    assert.equal(unsafeNestedExt.external.safety.reason, 'unsafe_external_dir');
   });
 });

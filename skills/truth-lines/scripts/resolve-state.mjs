@@ -144,12 +144,15 @@ function hasGitMarkerInTree(startDir) {
       const headSt = fs.lstatSync(path.join(cur, 'HEAD'));
       const objSt = fs.lstatSync(path.join(cur, 'objects'));
       const refSt = fs.lstatSync(path.join(cur, 'refs'));
-      if (headSt.isFile() && objSt.isDirectory() && refSt.isDirectory()) {
+      if ((headSt.isFile() || headSt.isSymbolicLink()) && objSt.isDirectory() && refSt.isDirectory()) {
         return { found: true, blocked: false, markerPath: cur, error: null };
       }
     } catch (err) {
       if (isAccessDeniedError(err)) {
         return { found: false, blocked: true, markerPath: null, error: err.message };
+      }
+      if (err && err.code !== 'ENOENT' && err.code !== 'ENOTDIR') {
+        return { found: true, blocked: false, markerPath: cur, error: err.message };
       }
     }
     const parent = path.dirname(cur);
@@ -193,6 +196,32 @@ function inspectNotGitRepoResult(dir, res) {
     };
   }
   return { confirmedNonGit: true, blocked: false, markerPath: null, error: null };
+}
+
+function findInterveningDotGitMarker(startDir, stopBeforeDir) {
+  let cur = resolveCanonicalPath(startDir);
+  const stopDir = resolveCanonicalPath(stopBeforeDir);
+  const stopKey = CASE_FOLD ? stopDir.toLowerCase() : stopDir;
+  while (isSameOrInside(cur, stopDir)) {
+    const curKey = CASE_FOLD ? cur.toLowerCase() : cur;
+    if (curKey === stopKey) break;
+    const dotGitPath = path.join(cur, '.git');
+    try {
+      fs.lstatSync(dotGitPath);
+      return { found: true, blocked: false, markerPath: dotGitPath, error: null };
+    } catch (err) {
+      if (isAccessDeniedError(err)) {
+        return { found: false, blocked: true, markerPath: null, error: err.message };
+      }
+      if (err && err.code !== 'ENOENT' && err.code !== 'ENOTDIR') {
+        return { found: true, blocked: false, markerPath: dotGitPath, error: err.message };
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return { found: false, blocked: false, markerPath: null, error: null };
 }
 
 function formatGitFailure(cmdDesc, res) {
@@ -944,6 +973,19 @@ export function detectRepoIdentity(
     return makeNonGitIdentity(realRoot, { gitError: gitError ?? 'git rev-parse --show-toplevel returned empty output', gitBlocked });
   }
   const gitTop = fs.realpathSync.native(rawTop);
+  const interveningMarker = findInterveningDotGitMarker(realRoot, gitTop);
+  if (interveningMarker.blocked) {
+    return makeNonGitIdentity(realRoot, {
+      gitError: `Permission denied inspecting Git repository markers: ${interveningMarker.error}`,
+      gitBlocked: true,
+    });
+  }
+  if (interveningMarker.found || interveningMarker.error) {
+    return makeNonGitIdentity(realRoot, {
+      gitError: `Corrupt or unreadable Git metadata at "${interveningMarker.markerPath || realRoot}" (skipped during Git discovery in favor of parent repository "${gitTop}")`,
+      gitBlocked: false,
+    });
+  }
   const gitDir = rawGitDir ? path.resolve(realRoot, rawGitDir) : null;
   const gitCommonDir = rawCommonDir ? path.resolve(realRoot, rawCommonDir) : gitDir;
   const isBare = bareStr === 'true';
@@ -1272,6 +1314,23 @@ function validateExternalContainment(
             sandboxBlocked: false,
             reason: 'inside_enclosing_repo',
             error: `${label} "${targetPath}" must not reside inside an enclosing parent repository (${probeTop})`,
+          };
+        }
+        const probeIntervening = findInterveningDotGitMarker(probeDir, probeTop);
+        if (probeIntervening.blocked) {
+          return {
+            safe: false,
+            sandboxBlocked: true,
+            reason: 'sandbox_read_blocked',
+            error: `Permission denied checking enclosing repository for ${label} "${targetPath}": ${probeIntervening.error}`,
+          };
+        }
+        if (probeIntervening.found || probeIntervening.error) {
+          return {
+            safe: false,
+            sandboxBlocked: false,
+            reason: 'unsafe_external_dir',
+            error: `Cannot verify enclosing repository safety for ${label} "${targetPath}": corrupt or unreadable Git metadata at "${probeIntervening.markerPath || probeDir}" (skipped during Git discovery in favor of parent repository "${probeTop}")`,
           };
         }
       } else {
