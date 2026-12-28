@@ -428,16 +428,11 @@ export function computeSnapshotHash({ repo = '.', base = null } = {}) {
   if (typeof repo !== 'string' || repo.trim() === '') {
     throw new Error('Invalid --repo argument: must be a non-empty directory path');
   }
-  let repoStat;
-  try {
-    repoStat = fs.statSync(repo);
-  } catch {
-    throw new Error(`Repository path is not an existing directory: ${repo}`);
+  const absRepo = path.resolve(repo);
+  if (!fs.existsSync(absRepo) || !fs.statSync(absRepo).isDirectory()) {
+    throw new Error(`Repository path is not an existing directory: ${absRepo}`);
   }
-  if (!repoStat.isDirectory()) {
-    throw new Error(`Repository path is not an existing directory: ${repo}`);
-  }
-  const realRepo = fs.realpathSync.native(repo);
+  const realRepo = fs.realpathSync.native(absRepo);
 
   const inside = git(realRepo, ['rev-parse', '--is-inside-work-tree'], { allowFailure: true });
   if (!inside || inside.trim() !== 'true') {

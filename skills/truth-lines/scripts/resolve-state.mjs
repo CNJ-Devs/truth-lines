@@ -18,6 +18,7 @@ const REQUIRED_GITIGNORE_ENTRIES = Object.freeze(['*.local.*', 'prep/', 'runtime
 const MACOS_SYSTEM_ALIAS_ROOTS = ['/tmp', '/var', '/etc'];
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f\u0085\u2028\u2029]/;
 const HASH16_RE = /^[0-9a-f]{16}$/;
+const CASE_FOLD = process.platform === 'darwin' || process.platform === 'win32';
 const GIT_MAX_BUFFER = 32 * 1024 * 1024;
 const UTF8_STRICT = new TextDecoder('utf-8', { fatal: true });
 const SAFE_GIT_CONFIG = ['-c', 'core.quotepath=false', '-c', 'color.ui=false'];
@@ -147,48 +148,6 @@ function hasGitMarkerInTree(startDir) {
   return { found: false, blocked: false, error: null };
 }
 
-function classifyNotGitFailure(startDir, res, cmdDesc = 'git rev-parse') {
-  if (res.errorCode === 'EACCES' || res.errorCode === 'EPERM') {
-    return { kind: 'blocked', error: formatGitFailure(cmdDesc, res) };
-  }
-  if (res.errorCode === 'ENOENT') {
-    const marker = hasGitMarkerInTree(startDir);
-    if (marker.blocked) {
-      return { kind: 'blocked', error: `Permission denied inspecting Git repository markers: ${marker.error}` };
-    }
-    if (!marker.found && !marker.error) {
-      return { kind: 'not_git', error: null };
-    }
-    return {
-      kind: 'error',
-      error: `Git executable unavailable while inspecting Git repository (${res.stderr})`,
-    };
-  }
-  if (res.errorCode || res.signal) {
-    return { kind: 'error', error: formatGitFailure(cmdDesc, res) };
-  }
-  if (/must be run in a work tree/i.test(res.stderr)) {
-    return {
-      kind: 'error',
-      error: `Target path is inside a bare repository or .git metadata rather than a Git work tree: ${startDir}`,
-    };
-  }
-  if (isConfirmedNotGitRepo(res)) {
-    const marker = hasGitMarkerInTree(startDir);
-    if (marker.blocked) {
-      return { kind: 'blocked', error: `Permission denied inspecting Git repository markers: ${marker.error}` };
-    }
-    if (marker.found || marker.error) {
-      return {
-        kind: 'error',
-        error: `Broken or unreadable Git repository metadata detected: ${formatGitFailure(cmdDesc, res)}`,
-      };
-    }
-    return { kind: 'not_git', error: null };
-  }
-  return { kind: 'error', error: formatGitFailure(cmdDesc, res) };
-}
-
 function formatGitFailure(cmdDesc, res) {
   if (res.signal) return `${cmdDesc} terminated by signal ${res.signal}`;
   if (res.errorCode) return `${cmdDesc} failed (${res.errorCode}): ${res.stderr}`;
@@ -197,14 +156,6 @@ function formatGitFailure(cmdDesc, res) {
 
 function normalizePosixPath(p) {
   return String(p ?? '').replace(/\\/g, '/').replace(/\/+$/, '') || '/';
-}
-
-function normalizeNativePath(p) {
-  const raw = String(p ?? '');
-  if (process.platform === 'win32') {
-    return raw.replace(/\\/g, '/').replace(/\/+$/, '') || '/';
-  }
-  return raw.replace(/\/+$/, '') || '/';
 }
 
 function toPlatformRelativePath(baseDir, targetPath) {
@@ -345,7 +296,7 @@ export function deriveRepoKey(repoId) {
 }
 
 export function deriveWorktreeKey(worktreePath) {
-  const normWt = normalizeNativePath(String(worktreePath ?? ''));
+  const normWt = normalizePosixPath(String(worktreePath ?? ''));
   const digest = crypto.createHash('sha256').update(normWt, 'utf8').digest('hex').slice(0, 12);
   return `${makeSlug(path.basename(normWt), 40, 'worktree')}-${digest}`;
 }
@@ -354,277 +305,18 @@ function expandHomePath(rawPath, homeDir = os.homedir(), label = 'external direc
   if (typeof rawPath !== 'string') {
     throw new Error(`Invalid ${label} path: must be a non-empty string`);
   }
-  if (!rawPath || !rawPath.trim() || CONTROL_CHAR_RE.test(rawPath) || /^~(?:[\\/]+\.?)*$/.test(rawPath)) {
+  const trimmed = rawPath.trim();
+  if (!trimmed || CONTROL_CHAR_RE.test(trimmed) || /^~(?:[\\/]+\.?)*$/.test(trimmed)) {
     throw new Error(`Invalid ${label} path: ${JSON.stringify(rawPath)}`);
   }
-  if (rawPath.startsWith('~/') || (process.platform === 'win32' && rawPath.startsWith('~\\'))) {
-    const expanded = path.join(homeDir, rawPath.slice(2));
+  if (trimmed.startsWith('~/') || (process.platform === 'win32' && trimmed.startsWith('~\\'))) {
+    const expanded = path.join(homeDir, trimmed.slice(2));
     if (path.resolve(expanded) === path.resolve(homeDir)) {
       throw new Error(`Invalid ${label} path: ${JSON.stringify(rawPath)}`);
     }
     return expanded;
   }
-  return rawPath;
-}
-
-function validateSuppliedPath(
-  rawPath,
-  { baseDir = process.cwd(), homeDir = os.homedir(), label = 'path', expectFile = false, allowMissingTail = false } = {}
-) {
-  if (typeof rawPath !== 'string' || !rawPath || !rawPath.trim() || CONTROL_CHAR_RE.test(rawPath)) {
-    return {
-      ok: false,
-      sandboxBlocked: false,
-      reason: 'invalid_path',
-      error: `Invalid ${label} path: ${JSON.stringify(rawPath)}`,
-    };
-  }
-  if (/^~(?:[\\/]+\.?)*$/.test(rawPath)) {
-    return {
-      ok: false,
-      sandboxBlocked: false,
-      reason: 'invalid_path',
-      error: `Invalid ${label} path: ${JSON.stringify(rawPath)}`,
-    };
-  }
-  if (expectFile) {
-    const badFileSyntax =
-      process.platform === 'win32'
-        ? /[\\/]$/.test(rawPath) || /(?:^|[\\/])\.\.?$/.test(rawPath)
-        : rawPath.endsWith('/') || /(?:^|\/)\.\.?$/.test(rawPath);
-    if (badFileSyntax) {
-      return {
-        ok: false,
-        sandboxBlocked: false,
-        reason: 'invalid_path',
-        error: `Invalid ${label} file path syntax: ${JSON.stringify(rawPath)}`,
-      };
-    }
-  }
-
-  let usedHomeExpansion = false;
-  let anchor;
-  let rawTail;
-  if (rawPath.startsWith('~/') || (process.platform === 'win32' && rawPath.startsWith('~\\'))) {
-    usedHomeExpansion = true;
-    anchor = normalizeMacSystemAlias(path.resolve(homeDir));
-    rawTail = rawPath.slice(2);
-  } else if (path.isAbsolute(rawPath)) {
-    const aliased = normalizeMacSystemAlias(rawPath);
-    const parsed = path.parse(aliased);
-    anchor = parsed.root;
-    rawTail = aliased.slice(parsed.root.length);
-  } else {
-    anchor = normalizeMacSystemAlias(path.resolve(baseDir));
-    rawTail = rawPath;
-  }
-
-  const sepRe = process.platform === 'win32' ? /[\\/]+/ : /\/+/;
-  const segments = rawTail.split(sepRe).filter(s => s.length > 0);
-
-  let cur = anchor;
-  let missingStarted = false;
-  for (let i = 0; i < segments.length; i += 1) {
-    const seg = segments[i];
-    const isLast = i === segments.length - 1;
-    if (seg === '.') {
-      if (missingStarted) {
-        return {
-          ok: false,
-          sandboxBlocked: false,
-          reason: 'invalid_path',
-          error: `${label} cannot traverse "." beneath non-existent component: ${rawPath}`,
-        };
-      }
-      try {
-        const st = fs.lstatSync(cur);
-        if (st.isSymbolicLink()) {
-          return {
-            ok: false,
-            sandboxBlocked: false,
-            reason: 'symlink_external_dir',
-            symlinkPath: cur,
-            error: `${label} path must not traverse or target a symbolic link: ${cur}`,
-          };
-        }
-        if (!st.isDirectory()) {
-          return {
-            ok: false,
-            sandboxBlocked: false,
-            reason: 'non_directory_external_dir',
-            error: `${label} path contains non-directory component: ${cur}`,
-          };
-        }
-      } catch (err) {
-        if (isAccessDeniedError(err)) {
-          return {
-            ok: false,
-            sandboxBlocked: true,
-            reason: 'sandbox_read_blocked',
-            error: `Permission denied accessing ${label} "${cur}": ${err.message}`,
-          };
-        }
-        if (err && err.code === 'ENOENT' && allowMissingTail) {
-          missingStarted = true;
-          continue;
-        }
-        return {
-          ok: false,
-          sandboxBlocked: false,
-          reason: 'invalid_path',
-          error: `${label} does not exist or cannot be inspected: ${rawPath}`,
-        };
-      }
-      continue;
-    }
-
-    if (seg === '..') {
-      if (missingStarted) {
-        return {
-          ok: false,
-          sandboxBlocked: false,
-          reason: 'invalid_path',
-          error: `${label} cannot traverse ".." through non-existent component: ${rawPath}`,
-        };
-      }
-      let curSt;
-      try {
-        curSt = fs.lstatSync(cur);
-      } catch (err) {
-        if (isAccessDeniedError(err)) {
-          return {
-            ok: false,
-            sandboxBlocked: true,
-            reason: 'sandbox_read_blocked',
-            error: `Permission denied accessing ${label} "${cur}": ${err.message}`,
-          };
-        }
-        return {
-          ok: false,
-          sandboxBlocked: false,
-          reason: 'invalid_path',
-          error: `${label} cannot traverse ".." through missing component "${cur}": ${rawPath}`,
-        };
-      }
-      if (curSt.isSymbolicLink()) {
-        return {
-          ok: false,
-          sandboxBlocked: false,
-          reason: 'symlink_external_dir',
-          symlinkPath: cur,
-          error: `${label} path must not traverse or target a symbolic link: ${cur}`,
-        };
-      }
-      if (!curSt.isDirectory()) {
-        return {
-          ok: false,
-          sandboxBlocked: false,
-          reason: 'non_directory_external_dir',
-          error: `${label} path contains non-directory component: ${cur}`,
-        };
-      }
-      cur = path.dirname(cur);
-      continue;
-    }
-
-    const next = path.join(cur, seg);
-    if (missingStarted) {
-      if (!allowMissingTail) {
-        return {
-          ok: false,
-          sandboxBlocked: false,
-          reason: 'missing',
-          error: `${label} does not exist: ${rawPath}`,
-        };
-      }
-      cur = next;
-      continue;
-    }
-
-    let nextSt;
-    try {
-      nextSt = fs.lstatSync(next);
-    } catch (err) {
-      if (isAccessDeniedError(err)) {
-        return {
-          ok: false,
-          sandboxBlocked: true,
-          reason: 'sandbox_read_blocked',
-          error: `Permission denied accessing ${label} "${next}": ${err.message}`,
-        };
-      }
-      if (err && err.code === 'ENOENT') {
-        if (allowMissingTail) {
-          missingStarted = true;
-          cur = next;
-          continue;
-        }
-        return {
-          ok: false,
-          sandboxBlocked: false,
-          reason: 'missing',
-          error: `${label} does not exist: ${rawPath}`,
-        };
-      }
-      return {
-        ok: false,
-        sandboxBlocked: false,
-        reason: 'invalid_path',
-        error: `Cannot inspect ${label} "${next}": ${err instanceof Error ? err.message : String(err)}`,
-      };
-    }
-
-    if (nextSt.isSymbolicLink()) {
-      return {
-        ok: false,
-        sandboxBlocked: false,
-        reason: 'symlink_external_dir',
-        symlinkPath: next,
-        error: `${label} path must not traverse or target a symbolic link: ${next}`,
-      };
-    }
-    if (!isLast) {
-      if (!nextSt.isDirectory()) {
-        return {
-          ok: false,
-          sandboxBlocked: false,
-          reason: 'non_directory_external_dir',
-          error: `${label} path contains non-directory component: ${next}`,
-        };
-      }
-    } else if (expectFile) {
-      if (!nextSt.isFile()) {
-        return {
-          ok: false,
-          sandboxBlocked: false,
-          reason: 'not_regular_file',
-          error: `${label} must be a regular file: ${rawPath}`,
-        };
-      }
-    } else if (!nextSt.isDirectory()) {
-      return {
-        ok: false,
-        sandboxBlocked: false,
-        reason: 'non_directory_external_dir',
-        error: `${label} path contains non-directory component: ${next}`,
-      };
-    }
-    cur = next;
-  }
-
-  if (usedHomeExpansion) {
-    const resolvedHome = normalizeMacSystemAlias(path.resolve(homeDir));
-    if (arePathsEquivalent(cur, resolvedHome)) {
-      return {
-        ok: false,
-        sandboxBlocked: false,
-        reason: 'invalid_path',
-        error: `Invalid ${label} path: ${JSON.stringify(rawPath)}`,
-      };
-    }
-  }
-
-  return { ok: true, sandboxBlocked: false, reason: null, resolvedPath: cur, error: null };
+  return trimmed;
 }
 
 export function resolveExternalRoot({ env = process.env, homeDir = os.homedir() } = {}) {
@@ -635,7 +327,7 @@ export function resolveExternalRoot({ env = process.env, homeDir = os.homedir() 
     };
   }
   if (typeof env?.XDG_CONFIG_HOME === 'string' && env.XDG_CONFIG_HOME.trim()) {
-    const rawXdg = env.XDG_CONFIG_HOME;
+    const rawXdg = env.XDG_CONFIG_HOME.trim();
     if (path.isAbsolute(rawXdg) && !CONTROL_CHAR_RE.test(rawXdg)) {
       return {
         source: 'env_xdg',
@@ -697,87 +389,11 @@ export function resolveExternalPaths({
   };
 }
 
-function probePathCaseInsensitive(targetPath) {
-  let cur = path.resolve(targetPath);
-  let curStat = null;
-  for (;;) {
-    try {
-      curStat = fs.lstatSync(cur, { bigint: true });
-      break;
-    } catch {
-      const parent = path.dirname(cur);
-      if (parent === cur) return process.platform === 'win32';
-      cur = parent;
-    }
-  }
-
-  const probeSiblingToggle = (parentDir, name, origStat) => {
-    const idx = name.search(/[A-Za-z]/);
-    if (idx === -1) return null;
-    const ch = name[idx];
-    const toggled = ch === ch.toLowerCase() ? ch.toUpperCase() : ch.toLowerCase();
-    const altName = name.slice(0, idx) + toggled + name.slice(idx + 1);
-    const origPath = path.join(parentDir, name);
-    const altPath = path.join(parentDir, altName);
-    try {
-      const altStat = fs.lstatSync(altPath, { bigint: true });
-      if (origStat.ino !== 0n && altStat.ino !== 0n) {
-        return origStat.dev === altStat.dev && origStat.ino === altStat.ino;
-      }
-      return fs.realpathSync.native(altPath) === fs.realpathSync.native(origPath);
-    } catch (err) {
-      if (err && err.code === 'ENOENT') return false;
-      return null;
-    }
-  };
-
-  if (curStat.isDirectory()) {
-    try {
-      const entries = fs.readdirSync(cur);
-      for (const entry of entries) {
-        if (!/[A-Za-z]/.test(entry)) continue;
-        try {
-          const st = fs.lstatSync(path.join(cur, entry), { bigint: true });
-          const res = probeSiblingToggle(cur, entry, st);
-          if (res !== null) return res;
-        } catch {
-          // try next entry
-        }
-      }
-    } catch {
-      // unreadable dir; try parent on same device
-    }
-  }
-
-  const targetDev = curStat.dev;
-  let node = cur;
-  let nodeStat = curStat;
-  for (;;) {
-    const parent = path.dirname(node);
-    if (parent === node) break;
-    let parentStat;
-    try {
-      parentStat = fs.lstatSync(parent, { bigint: true });
-    } catch {
-      break;
-    }
-    if (targetDev !== 0n && parentStat.dev !== targetDev) break;
-    const res = probeSiblingToggle(parent, path.basename(node), nodeStat);
-    if (res !== null) return res;
-    node = parent;
-    nodeStat = parentStat;
-  }
-
-  return process.platform === 'win32';
-}
-
 function normalizeMacSystemAlias(absPath) {
   if (process.platform !== 'darwin') return absPath;
+  const lower = absPath.toLowerCase();
   for (const root of MACOS_SYSTEM_ALIAS_ROOTS) {
-    const boundary = absPath.length === root.length || absPath[root.length] === path.sep;
-    if (!boundary) continue;
-    const prefix = absPath.slice(0, root.length);
-    if (prefix === root || (prefix.toLowerCase() === root && probePathCaseInsensitive('/'))) {
+    if (lower === root || lower.startsWith(`${root}${path.sep}`)) {
       try {
         return fs.realpathSync.native(root) + absPath.slice(root.length);
       } catch {
@@ -786,14 +402,6 @@ function normalizeMacSystemAlias(absPath) {
     }
   }
   return absPath;
-}
-
-function normalizeCanonicalEqualityKey(absPath) {
-  const norm = serializeCanonicalRoot(absPath);
-  if (process.platform === 'win32' && /^[a-z]:/i.test(norm)) {
-    return norm[0].toUpperCase() + norm.slice(1);
-  }
-  return norm;
 }
 
 function resolveCanonicalPath(absPath) {
@@ -814,26 +422,11 @@ function resolveCanonicalPath(absPath) {
   }
 }
 
-function isRelativeInside(rel) {
-  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !rel.startsWith('../') && !path.isAbsolute(rel));
-}
-
 function isSameOrInside(candidate, baseDir) {
-  const exactRel = path.relative(baseDir, candidate);
-  if (isRelativeInside(exactRel)) return true;
-  const foldedRel = path.relative(baseDir.toLowerCase(), candidate.toLowerCase());
-  if (!isRelativeInside(foldedRel)) return false;
-  return probePathCaseInsensitive(baseDir) && probePathCaseInsensitive(candidate);
-}
-
-function arePathsEquivalent(pathA, pathB) {
-  const a = normalizeCanonicalEqualityKey(pathA);
-  const b = normalizeCanonicalEqualityKey(pathB);
-  if (a === b) return true;
-  if (a.toLowerCase() === b.toLowerCase()) {
-    return probePathCaseInsensitive(pathA) && probePathCaseInsensitive(pathB);
-  }
-  return false;
+  const c = CASE_FOLD ? candidate.toLowerCase() : candidate;
+  const b = CASE_FOLD ? baseDir.toLowerCase() : baseDir;
+  const rel = path.relative(b, c);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !rel.startsWith('../') && !path.isAbsolute(rel));
 }
 
 function checkDirComponentsSafety(targetDir, label = 'External directory') {
@@ -1187,7 +780,7 @@ function makeNonGitIdentity(realRoot, { gitError = null, gitBlocked = false } = 
     probeSandboxBlocked: false,
     gitError,
     gitBlocked,
-    repoId: `local:${normalizeNativePath(realRoot)}`,
+    repoId: `local:${normalizePosixPath(realRoot)}`,
   };
 }
 
@@ -1209,16 +802,40 @@ export function detectRepoIdentity(
     env
   );
   if (!revRes.ok) {
-    const classified = classifyNotGitFailure(realRoot, revRes, 'git rev-parse');
-    if (classified.kind === 'not_git') {
+    if (isConfirmedNotGitRepo(revRes)) {
       if (remoteName !== undefined) {
         throw new Error(`Remote "${remoteName}" cannot be used outside a Git repository`);
       }
       return makeNonGitIdentity(realRoot);
     }
+    if (revRes.errorCode === 'ENOENT') {
+      const marker = hasGitMarkerInTree(realRoot);
+      if (marker.blocked) {
+        return makeNonGitIdentity(realRoot, {
+          gitError: `Permission denied inspecting Git repository markers: ${marker.error}`,
+          gitBlocked: true,
+        });
+      }
+      if (!marker.found && !marker.error) {
+        if (remoteName !== undefined) {
+          throw new Error(`Remote "${remoteName}" cannot be used outside a Git repository`);
+        }
+        return makeNonGitIdentity(realRoot);
+      }
+      return makeNonGitIdentity(realRoot, {
+        gitError: `Git executable unavailable while inspecting Git repository (${revRes.stderr})`,
+        gitBlocked: false,
+      });
+    }
+    if (/must be run in a work tree/i.test(revRes.stderr)) {
+      return makeNonGitIdentity(realRoot, {
+        gitError: `Target path is inside a bare repository or .git metadata rather than a Git work tree: ${realRoot}`,
+        gitBlocked: false,
+      });
+    }
     return makeNonGitIdentity(realRoot, {
-      gitError: classified.error,
-      gitBlocked: classified.kind === 'blocked',
+      gitError: formatGitFailure('git rev-parse', revRes),
+      gitBlocked: revRes.errorCode === 'EACCES' || revRes.errorCode === 'EPERM',
     });
   }
 
@@ -1282,7 +899,7 @@ export function detectRepoIdentity(
       left = path.resolve(gitDir);
       right = path.resolve(gitCommonDir);
     }
-    isLinkedWorktree = !arePathsEquivalent(left, right);
+    isLinkedWorktree = CASE_FOLD ? left.toLowerCase() !== right.toLowerCase() : left !== right;
   }
 
   const anchorInfo = resolvePrimaryWorktreeAnchor(realRoot, gitCommonDir, isBare, env);
@@ -1310,7 +927,7 @@ export function detectRepoIdentity(
   let useInitialSuper = firstSuperRaw !== null;
   const seenSuper = new Set();
   for (;;) {
-    const key = normalizeCanonicalEqualityKey(curSuper);
+    const key = CASE_FOLD ? curSuper.toLowerCase() : curSuper;
     if (seenSuper.has(key)) break;
     seenSuper.add(key);
     let superRaw;
@@ -1368,7 +985,7 @@ export function detectRepoIdentity(
   let remoteAmbiguous = false;
   let candidateRepoIds = [];
   let ambiguousBoundRepoIds = [];
-  let repoId = `local:${normalizeNativePath(primaryAnchor)}`;
+  let repoId = `local:${normalizePosixPath(primaryAnchor)}`;
 
   if (remoteName !== undefined) {
     if (!remotesMap.has(remoteName)) {
@@ -1597,22 +1214,32 @@ function validateExternalContainment(
             error: `${label} "${targetPath}" must not reside inside an enclosing parent repository (${probeTop})`,
           };
         }
-      } else {
-        const classified = classifyNotGitFailure(probeDir, probeTopRes, 'git rev-parse --show-toplevel');
-        if (classified.kind === 'blocked') {
+      } else if (!isConfirmedNotGitRepo(probeTopRes)) {
+        if (probeTopRes.errorCode === 'ENOENT') {
+          const marker = hasGitMarkerInTree(probeDir);
+          if (marker.blocked) {
+            return {
+              safe: false,
+              sandboxBlocked: true,
+              reason: 'sandbox_read_blocked',
+              error: `Permission denied checking enclosing repository for ${label} "${targetPath}": ${marker.error}`,
+            };
+          }
+          if (marker.found || marker.error) {
+            return {
+              safe: false,
+              sandboxBlocked: false,
+              reason: 'unsafe_external_dir',
+              error: `Cannot verify enclosing repository safety for ${label} "${targetPath}": Git unavailable`,
+            };
+          }
+        } else {
+          const isPerm = probeTopRes.errorCode === 'EACCES' || probeTopRes.errorCode === 'EPERM';
           return {
             safe: false,
-            sandboxBlocked: true,
-            reason: 'sandbox_read_blocked',
-            error: `Permission denied checking enclosing repository for ${label} "${targetPath}": ${classified.error}`,
-          };
-        }
-        if (classified.kind === 'error') {
-          return {
-            safe: false,
-            sandboxBlocked: false,
-            reason: 'unsafe_external_dir',
-            error: `Cannot verify enclosing repository safety for ${label} "${targetPath}": ${classified.error}`,
+            sandboxBlocked: isPerm,
+            reason: isPerm ? 'sandbox_read_blocked' : 'unsafe_external_dir',
+            error: `Cannot verify enclosing repository safety for ${label} "${targetPath}": ${formatGitFailure('git rev-parse --show-toplevel', probeTopRes)}`,
           };
         }
       }
@@ -2159,25 +1786,9 @@ function inspectRulesInputs({
   }
   const baseForExplicitDocs = isExternal ? canonicalExtDir : canonicalRepoRoot;
   for (const rawDoc of ruleDocs) {
-    const label = `--rule-doc ${JSON.stringify(rawDoc)}`;
-    const validated = validateSuppliedPath(rawDoc, {
-      baseDir: baseForExplicitDocs,
-      homeDir,
-      label,
-      expectFile: true,
-      allowMissingTail: false,
-    });
-    if (!validated.ok) {
-      return {
-        status: validated.sandboxBlocked ? 'blocked' : 'invalid',
-        path: defaultRulesPresent ? entryDisplay : null,
-        absPath: defaultRulesPresent ? entryAbs : null,
-        checkedAbsentPaths,
-        files: [],
-        error: validated.error,
-      };
-    }
-    targets.push({ absPath: validated.resolvedPath, label });
+    const expandedDoc = expandHomePath(rawDoc, homeDir, '--rule-doc');
+    const resolvedDoc = path.resolve(baseForExplicitDocs, expandedDoc);
+    targets.push({ absPath: resolvedDoc, label: `--rule-doc "${rawDoc}"` });
   }
 
   if (targets.length === 0) {
@@ -2214,52 +1825,18 @@ function inspectRulesInputs({
 
   for (const { absPath, label } of targets) {
     const normalizedAbs = normalizeMacSystemAlias(path.resolve(absPath));
-    const ancestorCheck = checkFileAncestorsSafety(normalizedAbs, label);
-    if (!ancestorCheck.safe) {
-      return makeFailure(ancestorCheck.sandboxBlocked ? 'blocked' : 'invalid', ancestorCheck.error);
-    }
-
-    let leafSt;
-    try {
-      leafSt = fs.lstatSync(normalizedAbs);
-    } catch (err) {
-      if (err && err.code === 'ENOENT') {
-        return makeFailure('invalid', `${label} does not exist: ${absPath}`);
-      }
-      if (isAccessDeniedError(err)) {
-        return makeFailure('blocked', `Permission denied accessing ${label}: ${err.message}`);
-      }
-      return makeFailure('invalid', `Cannot inspect ${label}: ${err instanceof Error ? err.message : String(err)}`);
-    }
-    if (leafSt.isSymbolicLink()) {
-      return makeFailure('invalid', `${label} must not be a symbolic link: ${absPath}`);
-    }
-    if (!leafSt.isFile()) {
-      return makeFailure('invalid', `${label} must be a regular file: ${absPath}`);
-    }
-
-    // Safe after ancestor & leaf symlink checks: canonicalizes exact on-disk casing
-    let canonicalFileAbs = normalizedAbs;
-    try {
-      canonicalFileAbs = fs.realpathSync.native(normalizedAbs);
-    } catch (err) {
-      if (isAccessDeniedError(err)) {
-        return makeFailure('blocked', `Permission denied canonicalizing ${label}: ${err.message}`);
-      }
-      return makeFailure('invalid', `Cannot canonicalize ${label}: ${err instanceof Error ? err.message : String(err)}`);
-    }
 
     if (isExternal) {
-      if (!isSameOrInside(canonicalFileAbs, canonicalExtDir)) {
+      if (!isSameOrInside(normalizedAbs, canonicalExtDir)) {
         return makeFailure('invalid', `${label} escapes external workspace: ${absPath}`);
       }
       for (const forbiddenSub of ['prep', 'runtime', 'worktrees']) {
         const subAbs = path.join(canonicalExtDir, forbiddenSub);
-        if (isSameOrInside(canonicalFileAbs, subAbs)) {
+        if (isSameOrInside(normalizedAbs, subAbs)) {
           return makeFailure('invalid', `${label} must not reside inside ephemeral ${forbiddenSub}/: ${absPath}`);
         }
       }
-      const cont = validateExternalContainment(canonicalFileAbs, label, repoIdentity, env, {
+      const cont = validateExternalContainment(normalizedAbs, label, repoIdentity, env, {
         checkVolatile: true,
         disallowAncestorOfRepo: false,
       });
@@ -2267,32 +1844,31 @@ function inspectRulesInputs({
         return makeFailure(cont.sandboxBlocked ? 'blocked' : 'invalid', cont.error);
       }
     } else {
-      if (!isSameOrInside(canonicalFileAbs, canonicalRepoRoot)) {
+      if (!isSameOrInside(normalizedAbs, canonicalRepoRoot)) {
         return makeFailure('invalid', `${label} escapes repository root: ${absPath}`);
       }
       for (const gm of gitMetaRoots) {
-        if (isSameOrInside(canonicalFileAbs, gm)) {
+        if (isSameOrInside(normalizedAbs, gm)) {
           return makeFailure('invalid', `${label} must not reside inside Git metadata: ${absPath}`);
         }
       }
-      const relFromRepo = toPlatformRelativePath(canonicalRepoRoot, canonicalFileAbs);
-      if (
-        !relFromRepo ||
-        relFromRepo.startsWith('..') ||
-        isSameOrInside(canonicalFileAbs, path.join(canonicalRepoRoot, '.git'))
-      ) {
+      const relFromRepo = toPlatformRelativePath(canonicalRepoRoot, normalizedAbs);
+      const relLower = relFromRepo.toLowerCase();
+      if (!relFromRepo || relFromRepo.startsWith('..') || relLower === '.git' || relLower.startsWith('.git/')) {
         return makeFailure('invalid', `${label} resolves outside repository worktree or inside .git/: ${absPath}`);
       }
       if (
-        arePathsEquivalent(canonicalFileAbs, path.join(canonicalRepoRoot, IN_REPO_GITIGNORE_REL)) ||
-        isSameOrInside(canonicalFileAbs, path.join(canonicalRepoRoot, IN_REPO_PREP_REL)) ||
-        isSameOrInside(canonicalFileAbs, path.join(canonicalRepoRoot, IN_REPO_RUNTIME_REL))
+        relLower === IN_REPO_GITIGNORE_REL ||
+        relLower === IN_REPO_PREP_REL ||
+        relLower.startsWith(`${IN_REPO_PREP_REL}/`) ||
+        relLower === IN_REPO_RUNTIME_REL ||
+        relLower.startsWith(`${IN_REPO_RUNTIME_REL}/`)
       ) {
         return makeFailure('invalid', `${label} collides with reserved ${STATE_DIR_NAME}/ path: ${relFromRepo}`);
       }
     }
 
-    const readRes = readRegularFileStrict(canonicalFileAbs, label);
+    const readRes = readRegularFileStrict(normalizedAbs, label);
     if (readRes.status === 'missing') {
       return makeFailure('invalid', `${label} does not exist: ${absPath}`);
     }
@@ -2306,7 +1882,18 @@ function inspectRulesInputs({
       return makeFailure('invalid', `${label} must be valid UTF-8`);
     }
 
-    const visitKey = normalizeCanonicalEqualityKey(canonicalFileAbs);
+    // Safe after readRegularFileStrict verified zero leaf or ancestor symlinks: canonicalizes on-disk casing
+    let canonicalFileAbs = normalizedAbs;
+    try {
+      canonicalFileAbs = fs.realpathSync.native(normalizedAbs);
+    } catch (err) {
+      if (isAccessDeniedError(err)) {
+        return makeFailure('blocked', `Permission denied canonicalizing ${label}: ${err.message}`);
+      }
+      return makeFailure('invalid', `Cannot canonicalize ${label}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+
+    const visitKey = CASE_FOLD ? canonicalFileAbs.toLowerCase() : canonicalFileAbs;
     if (visited.has(visitKey)) continue;
     visited.add(visitKey);
 
@@ -2346,23 +1933,8 @@ function inspectRulesInputs({
 }
 
 function inspectPrepDirInputs({ prepDir, source = 'explicit', activeMode, repoIdentity, env, homeDir }) {
-  const validated = validateSuppliedPath(prepDir, {
-    baseDir: process.cwd(),
-    homeDir,
-    label: '--prep-dir',
-    expectFile: false,
-    allowMissingTail: true,
-  });
-  if (!validated.ok) {
-    return {
-      status: validated.sandboxBlocked ? 'blocked' : 'invalid',
-      source,
-      path: String(prepDir ?? ''),
-      files: [],
-      error: validated.error,
-    };
-  }
-  const absPrepDir = validated.resolvedPath;
+  const expanded = expandHomePath(prepDir, homeDir, '--prep-dir');
+  const absPrepDir = path.resolve(expanded);
   const dirCheck = checkDirComponentsSafety(absPrepDir, '--prep-dir');
   if (!dirCheck.safe) {
     return {
@@ -2644,7 +2216,7 @@ function inspectExternalGitExcludeLeak(repoIdentity) {
 }
 
 function readGitBlobText(gitTop, oid, env, label) {
-  const res = spawnSync('git', ['-C', gitTop, ...SAFE_GIT_CONFIG, 'cat-file', 'blob', oid], {
+  const res = spawnSync('git', ['-C', gitTop, ...SAFE_GIT_CONFIG, 'cat-file', '-p', oid], {
     maxBuffer: GIT_MAX_BUFFER,
     stdio: ['ignore', 'pipe', 'pipe'],
     env: buildSanitizedGitEnv(env),
@@ -2671,12 +2243,6 @@ function readGitBlobText(gitTop, oid, env, label) {
   }
 }
 
-function computeGitBlobOid(bytes, oidHexLength) {
-  const alg = oidHexLength === 64 ? 'sha256' : oidHexLength === 40 ? 'sha1' : null;
-  if (!alg) return null;
-  return crypto.createHash(alg).update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
-}
-
 function inspectExternalRootGitignoreLeak(repoRoot, repoIdentity, env) {
   let headLoaded = false;
   let headOid = null;
@@ -2685,21 +2251,41 @@ function inspectExternalRootGitignoreLeak(repoRoot, repoIdentity, env) {
     if (headLoaded) return { status: 'ok' };
     headLoaded = true;
     if (!repoIdentity.isGitRepo) return { status: 'ok' };
-    const headRev = gitExecRaw(repoIdentity.gitTop, ['rev-parse', '--verify', '-q', 'HEAD:.gitignore^{blob}'], env);
-    if (headRev.ok && headRev.stdout.trim()) {
-      headOid = headRev.stdout.trim();
-      const headBlob = readGitBlobText(repoIdentity.gitTop, headOid, env, 'HEAD:.gitignore');
-      if (headBlob.status === 'blocked') return { status: 'blocked', error: headBlob.error };
-      if (headBlob.status !== 'ok') return { status: 'leak', error: headBlob.error };
-      headNormText = headBlob.text.replace(/\r\n?/g, '\n');
-      return { status: 'ok' };
-    }
-    if (headRev.errorCode || headRev.signal || headRev.status !== 1) {
-      const isPerm = headRev.errorCode === 'EACCES' || headRev.errorCode === 'EPERM';
+    const treeRev = gitExecRaw(repoIdentity.gitTop, ['rev-parse', '--verify', '-q', 'HEAD^{tree}'], env);
+    if (treeRev.errorCode || treeRev.signal || (treeRev.status !== 0 && treeRev.status !== 1)) {
+      const isPerm = treeRev.errorCode === 'EACCES' || treeRev.errorCode === 'EPERM';
       return {
         status: isPerm ? 'blocked' : 'leak',
-        error: `Cannot verify root .gitignore against HEAD: ${formatGitFailure('git rev-parse HEAD:.gitignore', headRev)}`,
+        error: `Cannot verify HEAD tree for root .gitignore: ${formatGitFailure('git rev-parse HEAD^{tree}', treeRev)}`,
       };
+    }
+    if (treeRev.status === 1) return { status: 'ok' };
+    const lsTree = gitExecRaw(
+      repoIdentity.gitTop,
+      ['--literal-pathspecs', 'ls-tree', '-z', 'HEAD', '--', '.gitignore'],
+      env
+    );
+    if (!lsTree.ok) {
+      const isPerm = lsTree.errorCode === 'EACCES' || lsTree.errorCode === 'EPERM';
+      return {
+        status: isPerm ? 'blocked' : 'leak',
+        error: `Cannot inspect HEAD:.gitignore: ${formatGitFailure('git ls-tree HEAD -- .gitignore', lsTree)}`,
+      };
+    }
+    for (const entry of lsTree.stdout.split('\0')) {
+      if (!entry) continue;
+      const tabIdx = entry.indexOf('\t');
+      if (tabIdx === -1) continue;
+      if (entry.slice(tabIdx + 1) !== '.gitignore') continue;
+      const [mode, type, oid] = entry.slice(0, tabIdx).trim().split(/\s+/);
+      if (type === 'blob' && (mode === '100644' || mode === '100755') && oid) {
+        headOid = oid;
+        const headBlob = readGitBlobText(repoIdentity.gitTop, headOid, env, 'HEAD:.gitignore');
+        if (headBlob.status === 'blocked') return { status: 'blocked', error: headBlob.error };
+        if (headBlob.status !== 'ok') return { status: 'leak', error: headBlob.error };
+        headNormText = headBlob.text.replace(/\r\n?/g, '\n');
+      }
+      break;
     }
     return { status: 'ok' };
   };
@@ -2708,7 +2294,6 @@ function inspectExternalRootGitignoreLeak(repoRoot, repoIdentity, env) {
   const readRes = readFileInCanonicalDirNoFollow(repoRoot, ['.gitignore'], '.gitignore');
   if (readRes.status === 'blocked') return { status: 'blocked', error: readRes.error };
   if (readRes.status !== 'missing' && readRes.status !== 'ok') return { status: 'leak', error: readRes.error };
-  let wtCleanBytes = null;
   if (readRes.status === 'ok') {
     let text;
     try {
@@ -2726,8 +2311,6 @@ function inspectExternalRootGitignoreLeak(repoRoot, repoIdentity, env) {
           error: 'External zero-footprint violation: root .gitignore contains a .truth-lines entry',
         };
       }
-    } else {
-      wtCleanBytes = readRes.bytes;
     }
   }
 
@@ -2753,12 +2336,7 @@ function inspectExternalRootGitignoreLeak(repoRoot, repoIdentity, env) {
         const oid = parts[1];
         if (!oid || checkedOids.has(oid)) continue;
         checkedOids.add(oid);
-        if (wtCleanBytes && computeGitBlobOid(wtCleanBytes, oid.length) === oid) {
-          continue;
-        }
-        if (headLoaded && headOid && oid === headOid) {
-          continue;
-        }
+        if (headLoaded && headOid && oid === headOid) continue;
         const blobRes = readGitBlobText(repoIdentity.gitTop, oid, env, 'staged .gitignore');
         if (blobRes.status === 'blocked') return { status: 'blocked', error: blobRes.error };
         if (blobRes.status !== 'ok') return { status: 'leak', error: blobRes.error };
@@ -2854,16 +2432,17 @@ export function resolveState({
     throw new Error('--workspace and --external-dir conflict; pass only one external directory');
   }
 
+  const absRepo = path.resolve(repoDir);
   let repoStat;
   try {
-    repoStat = fs.statSync(repoDir);
+    repoStat = fs.statSync(absRepo);
   } catch {
-    throw new Error(`Repository path does not exist: ${repoDir}`);
+    throw new Error(`Repository path does not exist: ${absRepo}`);
   }
   if (!repoStat.isDirectory()) {
-    throw new Error(`Repository path is not a directory: ${repoDir}`);
+    throw new Error(`Repository path is not a directory: ${absRepo}`);
   }
-  const realRepoDir = fs.realpathSync.native(repoDir);
+  const realRepoDir = fs.realpathSync.native(absRepo);
 
   const identity = detectRepoIdentity(realRepoDir, {
     remoteName: remote,
@@ -2891,52 +2470,16 @@ export function resolveState({
   const needExtSafety = Boolean(
     explicitExternal || extBindingPresent || hasMultipleExistingExternalBindings || extProbe.sandboxBlocked || identity.probeSandboxBlocked
   );
-  let suppliedExtCheck = { ok: true, sandboxBlocked: false, reason: null, error: null };
-  if (needExtSafety) {
-    if (rawExtDir !== undefined) {
-      suppliedExtCheck = validateSuppliedPath(rawExtDir, {
-        baseDir: process.cwd(),
-        homeDir,
-        label: '--external-dir',
-        expectFile: false,
-        allowMissingTail: true,
-      });
-    } else if (extPaths.source === 'env_truth_lines_home' && typeof env?.TRUTH_LINES_HOME === 'string') {
-      suppliedExtCheck = validateSuppliedPath(env.TRUTH_LINES_HOME, {
-        baseDir: process.cwd(),
-        homeDir,
-        label: 'TRUTH_LINES_HOME',
-        expectFile: false,
-        allowMissingTail: true,
-      });
-    } else if (extPaths.source === 'env_xdg' && typeof env?.XDG_CONFIG_HOME === 'string') {
-      suppliedExtCheck = validateSuppliedPath(env.XDG_CONFIG_HOME, {
-        baseDir: process.cwd(),
-        homeDir,
-        label: 'XDG_CONFIG_HOME',
-        expectFile: false,
-        allowMissingTail: true,
-      });
-    }
-  }
-  const extSafety = !needExtSafety
-    ? { safe: true, sandboxBlocked: false, reason: null, error: null, canonicalDir: null }
-    : !suppliedExtCheck.ok
-      ? {
-          safe: false,
-          sandboxBlocked: suppliedExtCheck.sandboxBlocked,
-          reason: suppliedExtCheck.reason,
-          error: suppliedExtCheck.error,
-          canonicalDir: null,
-        }
-      : validateExternalDirSafety(extPaths.externalDir, identity, env, [
-          extPaths.rootPrepDir,
-          extPaths.rootRuntimeDir,
-          extPaths.worktreesDir,
-          extPaths.worktreeDir,
-          extPaths.prepDir,
-          extPaths.runtimeDir,
-        ]);
+  const extSafety = needExtSafety
+    ? validateExternalDirSafety(extPaths.externalDir, identity, env, [
+        extPaths.rootPrepDir,
+        extPaths.rootRuntimeDir,
+        extPaths.worktreesDir,
+        extPaths.worktreeDir,
+        extPaths.prepDir,
+        extPaths.runtimeDir,
+      ])
+    : { safe: true, sandboxBlocked: false, reason: null, error: null, canonicalDir: null };
   const extSandboxBlocked = Boolean(extSafety.sandboxBlocked || extProbe.sandboxBlocked || identity.probeSandboxBlocked);
 
   let hasInRepoDir = false;
@@ -3197,7 +2740,13 @@ export function resolveState({
         reasons.push(prepInputs.error);
       }
       if (inspectedDefaultPrep) {
-        if (!arePathsEquivalent(prepInputs.path, inspectedDefaultPrep.path)) {
+        const expNorm = CASE_FOLD
+          ? serializeCanonicalRoot(prepInputs.path).toLowerCase()
+          : serializeCanonicalRoot(prepInputs.path);
+        const defNorm = CASE_FOLD
+          ? serializeCanonicalRoot(inspectedDefaultPrep.path).toLowerCase()
+          : serializeCanonicalRoot(inspectedDefaultPrep.path);
+        if (expNorm !== defNorm) {
           defaultPrepInputs = inspectedDefaultPrep;
           if (defaultPrepInputs.status === 'blocked') {
             blocked = true;
