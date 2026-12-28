@@ -396,12 +396,16 @@ function checkZeroExternalImports(ast, absFile, realSkillRoot, rel, errors) {
         errors.push(`${rel}: relative import escapes self-contained ${SKILL_REL}/ (${JSON.stringify(spec)})`);
         continue;
       }
+      if (!LOADABLE_MODULE_EXT_RE.test(urlResolvedRaw)) {
+        errors.push(`${rel}: relative import target must be a loadable JS/ESM module (${JSON.stringify(spec)})`);
+        continue;
+      }
       const targetExists = fs.existsSync(urlResolvedRaw);
       const targetLstat = targetExists ? fs.lstatSync(urlResolvedRaw) : null;
       if (!targetLstat || targetLstat.isSymbolicLink() || !targetLstat.isFile()) {
         errors.push(`${rel}: relative import target does not exist or is not a regular file (${JSON.stringify(spec)})`);
-      } else if (!LOADABLE_MODULE_EXT_RE.test(urlResolvedRaw)) {
-        errors.push(`${rel}: relative import target must be a loadable JS/ESM module (${JSON.stringify(spec)})`);
+      } else if (fs.realpathSync.native(urlResolvedRaw) !== urlResolvedRaw) {
+        errors.push(`${rel}: relative import target casing does not match file on disk (${JSON.stringify(spec)})`);
       }
       continue;
     }
