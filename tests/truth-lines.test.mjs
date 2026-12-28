@@ -2299,14 +2299,21 @@ describe('resolve-state.mjs (unified <state-root>, external zero-footprint, rule
     assert.equal(protoSelected.state, 'ready', protoSelected.reasons.join('; '));
     assert.equal(protoSelected.repo.repoId, 'github.com/example-org/proto-b');
 
-    // 7b. Broken linked worktree (.git gitfile pointing to missing metadata) fails closed instead of non-Git fallback (B06); non-Git --remote fails closed; CLI rejects duplicate options
+    // 7b. Broken linked worktree (.git gitfile pointing to missing metadata) and corrupt empty .git/ dir both fail closed instead of non-Git fallback (B06); non-Git --remote fails closed; CLI rejects duplicate options
     const brokenWtDir = path.join(base, 'broken-linked-wt');
     fs.mkdirSync(brokenWtDir, { recursive: true });
     fs.writeFileSync(path.join(brokenWtDir, '.git'), 'gitdir: /nonexistent/moved-repo/.git/worktrees/moved-checkout\n', 'utf8');
     const brokenWtRes = resolveState({ repoDir: brokenWtDir, env, homeDir: base });
     assert.equal(brokenWtRes.state, 'broken');
     assert.equal(brokenWtRes.inputs_hash, null);
-    assert.ok(brokenWtRes.reasons.some(r => r.includes('Broken or unreadable Git repository metadata')));
+    assert.ok(brokenWtRes.reasons.some(r => r.includes('git rev-parse')));
+
+    const corruptGitDir = path.join(base, 'corrupt-git-dir');
+    fs.mkdirSync(path.join(corruptGitDir, '.git'), { recursive: true });
+    const corruptGitRes = resolveState({ repoDir: corruptGitDir, env, homeDir: base });
+    assert.equal(corruptGitRes.state, 'broken');
+    assert.equal(corruptGitRes.inputs_hash, null);
+    assert.ok(corruptGitRes.reasons.some(r => r.includes('Broken or unreadable Git repository metadata')));
 
     const nonGitDir = path.join(base, 'non-git-dir');
     fs.mkdirSync(nonGitDir, { recursive: true });
