@@ -1,0 +1,15 @@
+{
+  "name": "cnj-devs-truth-lines",
+  "owner": {
+    "name": "CNJ-Devs"
+  },
+  "description": "Independent white-box alignment, logic-closure auditing, and adversarial code/consistency review for AI coding workflows.",
+  "plugins": [
+    {
+      "name": "truth-lines",
+      "description": "Progressive pre-code basis alignment and two-stage no-invention logic auditing paired with snapshot-bound independent white-box review and 4-axis finding evaluation.",
+      "version": "0.1.0",
+      "source": "./"
+    }
+  ]
+}

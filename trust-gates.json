@@ -1,5 +1,16 @@
 {
   "version": 1,
   "receiptPath": ".ofidd/runtime/trust-gates/receipt.json",
-  "gates": []
+  "gates": [
+    {
+      "id": "L0:hygiene",
+      "command": "node scripts/verify-hygiene.mjs",
+      "budgetMs": 5000
+    },
+    {
+      "id": "L1:tests",
+      "command": "node --test tests/truth-lines.test.mjs",
+      "budgetMs": 30000
+    }
+  ]
 }

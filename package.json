@@ -1,0 +1,23 @@
+{
+  "name": "truth-lines-repo",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "verify:hygiene": "node scripts/verify-hygiene.mjs",
+    "test": "node --test tests/truth-lines.test.mjs",
+    "verify": "node scripts/run-gates.mjs"
+  },
+  "devDependencies": {
+    "acorn": "^8.19.2",
+    "github-slugger": "^2.0.0",
+    "mdast-util-from-markdown": "^2.1.0",
+    "mdast-util-gfm": "^3.1.0",
+    "mdast-util-to-string": "^4.0.0",
+    "micromark-extension-gfm": "^3.0.0",
+    "semver": "^7.8.6",
+    "yaml": "^2.9.1"
+  }
+}

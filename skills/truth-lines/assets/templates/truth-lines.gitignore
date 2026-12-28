@@ -1,0 +1,4 @@
+# Managed by Truth Lines — local overrides, prep materials, and disposable runtime artifacts
+*.local.*
+prep/
+runtime/

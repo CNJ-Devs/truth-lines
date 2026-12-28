@@ -1,0 +1,30 @@
+name: Verify
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: [20, 22]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+      - name: Install repository verification devDependencies
+        run: npm ci
+      - name: Check JS syntax, JSON, DAG, headers, neutrality, and markdown hygiene
+        run: node scripts/verify-hygiene.mjs
+      - name: Run unit tests
+        run: node --test tests/truth-lines.test.mjs
