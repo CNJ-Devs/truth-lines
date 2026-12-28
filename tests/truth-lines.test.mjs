@@ -14,32 +14,16 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..
 const SNAPSHOT_CLI = path.join(REPO_ROOT, 'skills/truth-lines/scripts/snapshot-hash.mjs');
 const HYGIENE_CLI = path.join(REPO_ROOT, 'scripts/verify-hygiene.mjs');
 
-const GIT_ENV_VARS_TO_CLEAR = [
-  'GIT_DIR',
-  'GIT_WORK_TREE',
-  'GIT_COMMON_DIR',
-  'GIT_INDEX_FILE',
-  'GIT_OBJECT_DIRECTORY',
-  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
-  'GIT_NAMESPACE',
-  'GIT_SUPER_PREFIX',
-  'GIT_PREFIX',
-  'GIT_LITERAL_PATHSPECS',
-  'GIT_GLOB_PATHSPECS',
-  'GIT_NOGLOB_PATHSPECS',
-  'GIT_ICASE_PATHSPECS',
-  'GIT_CONFIG_PARAMETERS',
-  'GIT_CONFIG_COUNT',
-];
-
 function sanitizedGitEnv(extra = {}) {
-  const env = {
-    ...process.env,
-    GIT_CONFIG_GLOBAL: '/dev/null',
-    GIT_CONFIG_SYSTEM: '/dev/null',
-    GIT_CONFIG_NOSYSTEM: '1',
-  };
-  for (const key of GIT_ENV_VARS_TO_CLEAR) delete env[key];
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (key.startsWith('GIT_') && key !== 'GIT_EXEC_PATH') delete env[key];
+  }
+  env.GIT_CONFIG_GLOBAL = '/dev/null';
+  env.GIT_CONFIG_SYSTEM = '/dev/null';
+  env.GIT_CONFIG_NOSYSTEM = '1';
+  env.GIT_ATTR_NOSYSTEM = '1';
+  env.GIT_OPTIONAL_LOCKS = '0';
   return { ...env, ...extra };
 }
 
@@ -52,7 +36,7 @@ function makeTempDir(prefix) {
 }
 
 function initGitRepo(dir) {
-  runGit(dir, ['init', '-q', '-b', 'main']);
+  runGit(dir, ['init', '-q', '--template=', '-b', 'main']);
   runGit(dir, ['config', 'user.email', 'test@example.com']);
   runGit(dir, ['config', 'user.name', 'Test User']);
 }
@@ -194,6 +178,16 @@ describe('snapshot-hash.mjs', () => {
         }
       }
 
+      // Intentionally absent skip-worktree entry (sparse checkout) must keep dirty=false while still altering snapshot_hash
+      runGit(dir, ['update-index', '--skip-worktree', 'nested/item.txt']);
+      fs.unlinkSync(path.join(dir, 'nested/item.txt'));
+      const sparseMissing = computeSnapshotHash({ repo: dir });
+      assert.equal(sparseMissing.dirty, false);
+      assert.notEqual(sparseMissing.snapshot_hash, clean1.snapshot_hash);
+      runGit(dir, ['update-index', '--no-skip-worktree', 'nested/item.txt']);
+      runGit(dir, ['checkout', '--', 'nested/item.txt']);
+      assert.equal(computeSnapshotHash({ repo: dir }).snapshot_hash, clean1.snapshot_hash);
+
       // Unstaged edit -> staged edit -> commit against fixed --base all produce distinct hashes
       fs.writeFileSync(path.join(dir, 'app.js'), 'export const x = 2;\n', 'utf8');
       const unstaged = computeSnapshotHash({ repo: dir });
@@ -232,9 +226,10 @@ describe('snapshot-hash.mjs', () => {
       const parsed = JSON.parse(first.stdout);
       assert.match(parsed.snapshot_hash, /^[0-9a-f]{16}$/);
 
-      // Polluted GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE / GIT_LITERAL_PATHSPECS pointing to an unrelated repo
-      // must NOT hijack snapshot-hash.mjs and must leave the unrelated repo untouched.
+      // Polluted GIT_CONFIG / GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE / GIT_TEMPLATE_DIR / GIT_LITERAL_PATHSPECS
+      // must NOT hijack snapshot-hash.mjs OR fixture initialization, and must leave the unrelated repo untouched.
       const otherRepo = makeTempDir('tl-other-repo-');
+      const pollutedFixture = makeTempDir('tl-polluted-fixture-');
       try {
         initGitRepo(otherRepo);
         fs.writeFileSync(path.join(otherRepo, 'other.txt'), 'other\n', 'utf8');
@@ -244,9 +239,34 @@ describe('snapshot-hash.mjs', () => {
         const otherIndexBefore = fs.readFileSync(path.join(otherRepo, '.git/index'));
         const otherConfigBefore = fs.readFileSync(path.join(otherRepo, '.git/config'), 'utf8');
 
+        const savedEnv = {
+          GIT_CONFIG: process.env.GIT_CONFIG,
+          GIT_DIR: process.env.GIT_DIR,
+          GIT_WORK_TREE: process.env.GIT_WORK_TREE,
+          GIT_INDEX_FILE: process.env.GIT_INDEX_FILE,
+          GIT_LITERAL_PATHSPECS: process.env.GIT_LITERAL_PATHSPECS,
+        };
+        try {
+          process.env.GIT_CONFIG = path.join(otherRepo, '.git/config');
+          process.env.GIT_DIR = path.join(otherRepo, '.git');
+          process.env.GIT_WORK_TREE = otherRepo;
+          process.env.GIT_INDEX_FILE = path.join(otherRepo, '.git/index');
+          process.env.GIT_LITERAL_PATHSPECS = '1';
+          initGitRepo(pollutedFixture);
+          fs.writeFileSync(path.join(pollutedFixture, 'p.txt'), 'ok\n', 'utf8');
+          runGit(pollutedFixture, ['add', 'p.txt']);
+          runGit(pollutedFixture, ['commit', '-q', '-m', 'fixture init']);
+        } finally {
+          for (const [k, v] of Object.entries(savedEnv)) {
+            if (v === undefined) delete process.env[k];
+            else process.env[k] = v;
+          }
+        }
+
         const polluted = spawnSync(process.execPath, [SNAPSHOT_CLI, '--repo', dir], {
           encoding: 'utf8',
           env: sanitizedGitEnv({
+            GIT_CONFIG: path.join(otherRepo, '.git/config'),
             GIT_DIR: path.join(otherRepo, '.git'),
             GIT_WORK_TREE: otherRepo,
             GIT_INDEX_FILE: path.join(otherRepo, '.git/index'),
@@ -264,6 +284,7 @@ describe('snapshot-hash.mjs', () => {
         assert.equal(fs.readFileSync(path.join(otherRepo, '.git/config'), 'utf8'), otherConfigBefore);
       } finally {
         fs.rmSync(otherRepo, { recursive: true, force: true });
+        fs.rmSync(pollutedFixture, { recursive: true, force: true });
       }
 
       if (process.platform !== 'win32') {
@@ -505,6 +526,7 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
         '/home/李/dev',
         'C:\\users\\alice\\dev',
         '&#47;Users&#47;alice&#47;dev',
+        '![&#47;Users&#47;alice&#47;dev][refimg]\n\n[refimg]: ../assets/templates/decision-index.md',
       ]) {
         fs.writeFileSync(refFile, `${origRef}\nPath leak: ${homePath}\n`, 'utf8');
         assert.ok(verifyRepo(dir).errors.some(e => e.includes('local user path leak')), `Expected home path leak for ${homePath}`);
@@ -612,9 +634,11 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
       assert.ok(verifyRepo(dir).errors.some(e => e.includes('Missing required repository document: AGENTS.md')));
       fs.writeFileSync(agentsFile, origAgents, 'utf8');
 
-      // 5. Tool/host/VCS neutrality in references/, harness/, and assets/templates/
-      fs.writeFileSync(refFile, `${origRef}\nUse git status here.\n`, 'utf8');
-      assert.ok(verifyRepo(dir).errors.some(e => e.includes('tool/host neutrality')));
+      // 5. Tool/host/VCS neutrality in references/, harness/, and assets/templates/ (raw + decoded HTML entities)
+      for (const neutralLeak of ['Use git status here.', 'Use &#103;it status here.']) {
+        fs.writeFileSync(refFile, `${origRef}\n${neutralLeak}\n`, 'utf8');
+        assert.ok(verifyRepo(dir).errors.some(e => e.includes('tool/host neutrality')), `Expected neutrality failure for ${neutralLeak}`);
+      }
       fs.writeFileSync(refFile, origRef, 'utf8');
 
       const harnessFile = path.join(dir, 'skills/truth-lines/harness/review-runtime.md');
@@ -708,20 +732,24 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
           ["import { createRequire } from 'node:module';\nconst load = createRequire(import.meta.url);\nexport const y = load('yaml');\n", 'node:module loader import forbidden'],
           ["await import('node:module');\n", 'node:module loader import forbidden'],
           ["const m = process.getBuiltinModule('node:module');\nconsole.log(m);\n", 'dynamic module loader API (getBuiltinModule)'],
-          ["const g = process['getBuiltinModule'];\nconsole.log(g('module'));\n", 'dynamic module loader API (getBuiltinModule)'],
+          ["const g = process['getBuiltinModule'];\nconsole.log(g('module'));\n", 'indirect, destructured, or computed access to process'],
           ["const { getBuiltinModule: g } = process;\nconsole.log(g('module'));\n", 'dynamic module loader API (getBuiltinModule)'],
-          ["const { ['getBuiltinModule']: g } = process;\nconsole.log(g('module'));\n", 'dynamic module loader API (getBuiltinModule)'],
+          ["const { ['getBuiltinModule']: g } = process;\nconsole.log(g('module'));\n", 'computed destructuring key forbidden'],
           ["import { getBuiltinModule as builtin } from 'node:process';\nexport const y = builtin('module');\n", 'dynamic module loader API (getBuiltinModule)'],
-          ["const g = process['getBuiltin' + 'Module'];\nconsole.log(g('module'));\n", 'dynamic module loader API (getBuiltinModule)'],
-          ["const g = process[`${'getBuiltin'}Module`];\nconsole.log(g('module'));\n", 'dynamic module loader API (getBuiltinModule)'],
-          ["const k = 'getBuiltinModule';\nconst g = process[k];\nconsole.log(g('module'));\n", 'dynamic module loader API (getBuiltinModule)'],
-          ["const a = 'getBuiltin';\nconst b = a + 'Module';\nconst g = process[b];\nconsole.log(g('module'));\n", 'dynamic module loader API (getBuiltinModule)'],
-          ["function load(k) { return process[k]; }\nexport default load;\n", 'dynamic computed property lookup on process'],
+          ["import * as proc from 'node:process';\nconsole.log(proc);\n", 'default or namespace import of node:process forbidden'],
+          ["const g = process['getBuiltin' + 'Module'];\nconsole.log(g('module'));\n", 'indirect, destructured, or computed access to process'],
+          ["const g = process[`${'getBuiltin'}Module`];\nconsole.log(g('module'));\n", 'indirect, destructured, or computed access to process'],
+          ["const k = 'getBuiltinModule';\nconst g = process[k];\nconsole.log(g('module'));\n", 'indirect, destructured, or computed access to process'],
+          ["function load(k) { return process[k]; }\nexport default load;\n", 'indirect, destructured, or computed access to process'],
+          ["function load(k) { const { [k]: api } = process; return api; }\nexport default load;\n", 'indirect, destructured, or computed access to process'],
+          ["function f() { const specifier = 'node:fs'; return specifier; }\nawait import(specifier);\n", 'dynamic or computed import()'],
           ["import 'node:no_such_module';\n", 'unknown or unsupported Node built-in import'],
           ["import './not-here.mjs';\n", 'relative import target does not exist or is not a regular file'],
+          ["import '../SKILL.md';\n", 'relative import target must be a loadable JS/ESM module'],
           ["const p = 'C:\\\\Users\\\\alice\\\\dev';\nconsole.log(p);\n", 'local user path leak'],
+          ["export const cfg = { 'C:\\\\Users\\\\alice\\\\dev': 1 };\n", 'local user path leak'],
           ["await import(dynamicPath);\n", 'dynamic or computed import()'],
-          ["await import('./' + '../../../scripts/verify-hygiene.mjs');\n", 'relative import escapes'],
+          ["await import('./' + '../../../scripts/verify-hygiene.mjs');\n", 'dynamic or computed import()'],
           ["const r = require(dynamicPath);\nconsole.log(r);\n", 'dynamic or computed require()'],
           ["import x from '../../../scripts/verify-hygiene.mjs';\nconsole.log(x);\n", 'relative import escapes'],
           ["await import('./%2E%2E/%2E%2E/%2E%2E/scripts/verify-hygiene.mjs');\n", 'relative import escapes'],
@@ -756,65 +784,73 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
         fs.unlinkSync(symNm);
       }
 
-      // 10. SKILL.md YAML 1.2 frontmatter validation (aliases, tags, NUL, quoted controls, decoded privacy) + AST mode routing + containment
+      // 10. SKILL.md YAML 1.2 frontmatter validation (structurally built fixtures) + designated Playbook column routing + containment
       const skillFile = path.join(dir, 'skills/truth-lines/SKILL.md');
       const origSkill = fs.readFileSync(skillFile, 'utf8');
       const normSkill = origSkill.replace(/\r\n?/g, '\n');
+      const fmSplit = normSkill.match(/^---\n[\s\S]*?\n---([\s\S]*)$/);
+      assert.ok(fmSplit, 'Expected SKILL.md to contain YAML frontmatter');
+      const skillBody = fmSplit[1];
+      const withFm = fmBody => `---\n${fmBody}\n---${skillBody}`;
+      const validDesc = 'description: Valid long enough description text here';
       const aliasBombFm =
-        'a: &a [x,x,x,x,x,x,x,x,x,x]\nb: &b [*a,*a,*a,*a,*a,*a,*a,*a,*a,*a]\nc: &c [*b,*b,*b,*b,*b,*b,*b,*b,*b,*b]\nname: truth-lines\ndescription: Valid long enough description text here';
-      for (const badSkill of [
-        normSkill.replace(/^description:[\s\S]*?(?=\n---)/m, 'description: ""\ndescription: Valid description text that is long enough'),
-        normSkill.replace(/^name: truth-lines$/m, '&n name: wrong\n*n : truth-lines'),
-        normSkill.replace(/^name: truth-lines$/m, 'name: truth-lines\n  staging'),
-        normSkill.replace(/^name: truth-lines$/m, 'name: truth-lines\u00a0#staging'),
-        normSkill.replace(/^name: truth-lines$/m, 'name: "truth-\\U00110000lines"'),
-        normSkill.replace(/^description:[\s\S]*?(?=\n---)/m, 'description:release-notes-v1: some extra notes'),
-        normSkill.replace(/^description:[\s\S]*?(?=\n---)/m, 'description: >- # comment only, not a real description'),
-        normSkill.replace(/^description:[\s\S]*?(?=\n---)/m, 'description: >-\u00a0# malformed block header comment'),
-        normSkill.replace(/^description:[\s\S]*?(?=\n---)/m, 'description: |3-\n  Only two spaces of indentation here.'),
-        normSkill.replace(/^description:[\s\S]*?(?=\n---)/m, `description: ${'\u0085'.repeat(20)}`),
-        normSkill.replace(/^description:[\s\S]*?(?=\n---)/m, 'description: "Sufficiently long quoted description with \\uD800 surrogate"'),
-        normSkill.replace(/^description:[\s\S]*?(?=\n---)/m, 'description: Valid description containing \u0000 nul byte'),
-        normSkill.replace(/^description:[\s\S]*?(?=\n---)/m, 'description: Valid description containing \u0081 c1 control'),
-        normSkill.replace(/^description:[\s\S]*?(?=\n---)/m, 'description: Valid description containing \x7f unquoted DEL'),
-        normSkill.replace(/^description:[\s\S]*?(?=\n---)/m, 'description: *missing'),
-        normSkill.replace(/^name: truth-lines[\s\S]*?(?=\n---)/m, aliasBombFm),
-        normSkill.replace(/^description:[\s\S]*?(?=\n---)/m, 'description: !custom Valid description text that is long enough'),
-        normSkill.replace(/^description:[\s\S]*?(?=\n---)/m, 'description: "Review code from C:\\\\Users\\\\alice\\\\Documents safely"'),
-        normSkill.replace(/^name: truth-lines[\s\S]*?(?=\n---)/m, ''),
-        normSkill.replace(/^name: truth-lines[\s\S]*?(?=\n---)/m, '# comment only'),
-        normSkill.replace(/^name: truth-lines[\s\S]*?(?=\n---)/m, 'null'),
-        normSkill.replace(/^name: truth-lines[\s\S]*?(?=\n---)/m, '~'),
-        normSkill.replace(
-          /^---\n[\s\S]*?\n---/,
-          '---\nname: truth-lines\ndescription: Valid long enough description text here\nextra: !!set {"C:\\\\Users\\\\alice\\\\dev": null}\n---'
-        ),
+        'a: &a [x,x,x,x,x,x,x,x,x,x]\nb: &b [*a,*a,*a,*a,*a,*a,*a,*a,*a,*a]\nc: &c [*b,*b,*b,*b,*b,*b,*b,*b,*b,*b]\nname: truth-lines\n' +
+        validDesc;
+      for (const badFm of [
+        'name: truth-lines\ndescription: ""\ndescription: Valid description text that is long enough',
+        `&n name: wrong\n*n : truth-lines\n${validDesc}`,
+        `name: truth-lines\n  staging\n${validDesc}`,
+        `name: truth-lines\u00a0#staging\n${validDesc}`,
+        `name: "truth-\\U00110000lines"\n${validDesc}`,
+        'name: truth-lines\ndescription:release-notes-v1: some extra notes',
+        'name: truth-lines\ndescription: >- # comment only, not a real description',
+        'name: truth-lines\ndescription: >-\u00a0# malformed block header comment',
+        'name: truth-lines\ndescription: |3-\n  Only two spaces of indentation here.',
+        `name: truth-lines\ndescription: ${'\u0085'.repeat(20)}`,
+        'name: truth-lines\ndescription: "Sufficiently long quoted description with \\uD800 surrogate"',
+        'name: truth-lines\ndescription: Valid description containing \u0000 nul byte',
+        'name: truth-lines\ndescription: Valid description containing \u0081 c1 control',
+        'name: truth-lines\ndescription: Valid description containing \x7f unquoted DEL',
+        'name: truth-lines\ndescription: *missing',
+        aliasBombFm,
+        'name: truth-lines\ndescription: !custom Valid description text that is long enough',
+        'name: truth-lines\ndescription: "Review code from C:\\\\Users\\\\alice\\\\Documents safely"',
+        '',
+        '# comment only',
+        'null',
+        '~',
+        `name: truth-lines\n${validDesc}\nextra: !!set {"C:\\\\Users\\\\alice\\\\dev": null}`,
       ]) {
-        assert.notEqual(badSkill, normSkill, 'Expected SKILL.md negative fixture mutation to modify frontmatter');
-        fs.writeFileSync(skillFile, badSkill, 'utf8');
+        fs.writeFileSync(skillFile, withFm(badFm), 'utf8');
         const rSkill = verifyRepo(dir);
-        assert.equal(rSkill.ok, false, 'Expected malformed or leaking SKILL.md YAML frontmatter to fail closed without throwing');
+        assert.equal(rSkill.ok, false, `Expected malformed or leaking SKILL.md YAML frontmatter to fail closed: ${JSON.stringify(badFm)}`);
       }
       // YAML 1.2.2 §7.3.1 & §7.3.2 allow nb-json (including literal DEL U+007F and C1) inside double- and single-quoted scalars
       for (const quotedDesc of [
         'description: "Valid long enough description with \x7f DEL allowed in double quotes"',
         "description: 'Valid long enough description with \x7f DEL and \u0081 C1 allowed in single quotes'",
       ]) {
-        const mutatedOk = normSkill.replace(/^description:[\s\S]*?(?=\n---)/m, quotedDesc);
-        assert.notEqual(mutatedOk, normSkill);
-        fs.writeFileSync(skillFile, mutatedOk, 'utf8');
+        fs.writeFileSync(skillFile, withFm(`name: truth-lines\n${quotedDesc}`), 'utf8');
         assert.equal(verifyRepo(dir).ok, true, `Expected valid quoted YAML scalar to pass: ${quotedDesc}`);
       }
-      // SKILL.md must reject prose-only playbook mentions without links, misrouted mode rows, and external URLs
-      const noLinkSkill = normSkill.replace('[playbooks/align.md](playbooks/align.md)', '`playbooks/align.md`');
-      assert.notEqual(noLinkSkill, normSkill);
-      fs.writeFileSync(skillFile, noLinkSkill, 'utf8');
+      // SKILL.md must reject prose-only playbook mentions, misrouted Playbook cells, fragment-only Playbook cells, and external URLs
+      const alignLinkRe = /\[[^\]]*\]\(playbooks\/align\.md\)/;
+      assert.match(normSkill, alignLinkRe);
+      fs.writeFileSync(skillFile, normSkill.replace(alignLinkRe, '`playbooks/align.md`'), 'utf8');
       assert.ok(verifyRepo(dir).errors.some(e => e.includes('SKILL.md must link to playbooks/align.md')));
 
-      const swappedRouteSkill = normSkill.replace('[playbooks/align.md](playbooks/align.md)', '[playbooks/evaluate.md](playbooks/evaluate.md)');
-      assert.notEqual(swappedRouteSkill, normSkill);
-      fs.writeFileSync(skillFile, swappedRouteSkill, 'utf8');
-      assert.ok(verifyRepo(dir).errors.some(e => e.includes('mode "align" row must link exclusively to playbooks/align.md')));
+      fs.writeFileSync(skillFile, normSkill.replace(alignLinkRe, '[playbooks/evaluate.md](playbooks/evaluate.md)'), 'utf8');
+      assert.ok(verifyRepo(dir).errors.some(e => e.includes('mode "align" Playbook cell must link exclusively to playbooks/align.md')));
+
+      // Moving the valid link into the description cell while pointing the Playbook cell at a fragment must fail
+      const alignRowRe = /^(\|[^|]*\balign\b[^|]*\|)([^|]*)\|([^|]*)\|$/im;
+      assert.match(normSkill, alignRowRe);
+      fs.writeFileSync(
+        skillFile,
+        normSkill.replace(alignRowRe, '$1$2 [align](playbooks/align.md) | [align](#choose-your-mode) |'),
+        'utf8'
+      );
+      assert.ok(verifyRepo(dir).errors.some(e => e.includes('mode "align" Playbook cell must link exclusively to playbooks/align.md')));
 
       fs.writeFileSync(skillFile, `${normSkill}\nSee [ext](https://example.com).\n`, 'utf8');
       assert.ok(verifyRepo(dir).errors.some(e => e.includes('external link forbidden')));
@@ -823,14 +859,14 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
       assert.ok(verifyRepo(dir).errors.some(e => e.includes('escapes self-contained')));
       fs.writeFileSync(skillFile, origSkill, 'utf8');
 
-      // 11. Manifests, plugin skills entries (./ prefix + regular/contained SKILL.md), duplicate JSON keys, decoded privacy, root lockfile parity, and effective .gitignore
+      // 11. Manifests, canonical duplicate targets, plugin skills entries, duplicate JSON keys, decoded privacy, root lockfile parity, and effective .gitignore
       const pluginFile = path.join(dir, '.claude-plugin/plugin.json');
       const origPlugin = fs.readFileSync(pluginFile, 'utf8');
-      for (const badSkillEntry of ['./skills/missing', 'skills/truth-lines', './skills/../skills/truth-lines', 42]) {
+      for (const badSkillEntry of ['./skills/missing', './skills/truth-lines/', 'skills/truth-lines', './skills/../skills/truth-lines', 42]) {
         const badPlugin = JSON.parse(origPlugin);
         badPlugin.skills.push(badSkillEntry);
         fs.writeFileSync(pluginFile, JSON.stringify(badPlugin, null, 2), 'utf8');
-        assert.equal(verifyRepo(dir).ok, false, `Expected plugin.json to reject invalid skill entry ${JSON.stringify(badSkillEntry)}`);
+        assert.equal(verifyRepo(dir).ok, false, `Expected plugin.json to reject invalid or duplicate skill entry ${JSON.stringify(badSkillEntry)}`);
       }
       // Extra skill directory with SKILL.md as directory or symlink outside repo must fail closed
       const extraSkillDir = path.join(dir, 'skills/extra');
@@ -901,6 +937,15 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
       emptySourceMarket.plugins[0].source = '';
       fs.writeFileSync(marketFile, JSON.stringify(emptySourceMarket, null, 2), 'utf8');
       assert.ok(verifyRepo(dir).errors.some(e => e.includes('source must be a relative "./" path')));
+
+      // Extra marketplace entry targeting the same canonical plugin dir with a different name/version must fail
+      const dupSourceMarket = JSON.parse(origMarket);
+      dupSourceMarket.plugins.push({ name: 'other-plugin', version: '9.9.9', source: './.' });
+      fs.writeFileSync(marketFile, JSON.stringify(dupSourceMarket, null, 2), 'utf8');
+      const rDupMarket = verifyRepo(dir);
+      assert.equal(rDupMarket.ok, false);
+      assert.ok(rDupMarket.errors.some(e => e.includes('duplicate plugin source target')));
+      assert.ok(rDupMarket.errors.some(e => e.includes('Plugin name mismatch')));
       fs.writeFileSync(marketFile, origMarket, 'utf8');
 
       const pkgFile = path.join(dir, 'package.json');
@@ -974,11 +1019,26 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
       });
       assert.notEqual(subRun.status, 0);
       assert.ok(subRun.stderr.includes('must not ignore tracked .ofidd/'));
-      // Machine-local .git/info/exclude must NOT mask a missing node_modules/ rule in tracked .gitignore
+      // Machine-local .git/info/exclude AND poisoned GIT_TEMPLATE_DIR must NOT mask a missing node_modules/ rule
       initGitRepo(dir);
+      fs.mkdirSync(path.join(dir, '.git/info'), { recursive: true });
       fs.writeFileSync(path.join(dir, '.git/info/exclude'), 'node_modules/\n', 'utf8');
       fs.writeFileSync(giFile, '# empty\n', 'utf8');
       assert.ok(verifyRepo(dir).errors.some(e => e.includes('must effectively ignore')));
+
+      const poisonedTpl = makeTempDir('tl-git-tpl-');
+      try {
+        fs.mkdirSync(path.join(poisonedTpl, 'info'), { recursive: true });
+        fs.writeFileSync(path.join(poisonedTpl, 'info/exclude'), 'node_modules/\n', 'utf8');
+        const tplRun = spawnSync(process.execPath, [HYGIENE_CLI, dir], {
+          encoding: 'utf8',
+          env: sanitizedGitEnv({ GIT_TEMPLATE_DIR: poisonedTpl }),
+        });
+        assert.notEqual(tplRun.status, 0);
+        assert.ok(tplRun.stderr.includes('must effectively ignore'));
+      } finally {
+        fs.rmSync(poisonedTpl, { recursive: true, force: true });
+      }
       fs.writeFileSync(giFile, origGi, 'utf8');
       const cleanEnvRun = spawnSync(process.execPath, [HYGIENE_CLI, REPO_ROOT], {
         encoding: 'utf8',

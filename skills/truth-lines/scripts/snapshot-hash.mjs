@@ -16,27 +16,12 @@ const SAFE_GIT_CONFIG = [
   'color.ui=false',
 ];
 
-const GIT_ENV_VARS_TO_CLEAR = [
-  'GIT_DIR',
-  'GIT_WORK_TREE',
-  'GIT_COMMON_DIR',
-  'GIT_INDEX_FILE',
-  'GIT_OBJECT_DIRECTORY',
-  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
-  'GIT_NAMESPACE',
-  'GIT_SUPER_PREFIX',
-  'GIT_PREFIX',
-  'GIT_LITERAL_PATHSPECS',
-  'GIT_GLOB_PATHSPECS',
-  'GIT_NOGLOB_PATHSPECS',
-  'GIT_ICASE_PATHSPECS',
-  'GIT_CONFIG_PARAMETERS',
-  'GIT_CONFIG_COUNT',
-];
-
 function buildSanitizedGitEnv() {
-  const env = { ...process.env, GIT_OPTIONAL_LOCKS: '0' };
-  for (const key of GIT_ENV_VARS_TO_CLEAR) delete env[key];
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (key.startsWith('GIT_') && key !== 'GIT_EXEC_PATH') delete env[key];
+  }
+  env.GIT_OPTIONAL_LOCKS = '0';
   return env;
 }
 
@@ -227,7 +212,7 @@ function hashFileEntry(
     updateField(hasher, `${recordTag}_TYPE`, 'DISPLACED_SYMLINK');
     updateField(hasher, `${recordTag}_ANCESTOR`, ancestorCheck.ancestorRelBuf);
     updateField(hasher, `${recordTag}_ANCESTOR_LINK`, ancestorCheck.linkTarget);
-    return { displaced: true };
+    return { displacedSymlink: true };
   }
   if (ancestorCheck.status === 'missing') {
     if (!allowMissing) {
@@ -237,7 +222,7 @@ function hashFileEntry(
     }
     updateField(hasher, `${recordTag}_PATH`, relBuf);
     updateField(hasher, `${recordTag}_TYPE`, 'MISSING');
-    return { displaced: true };
+    return { displacedSymlink: false };
   }
   const fullBuf = Buffer.concat([rootBuf, relBuf]);
   let st;
@@ -247,7 +232,7 @@ function hashFileEntry(
     if (allowMissing && err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) {
       updateField(hasher, `${recordTag}_PATH`, relBuf);
       updateField(hasher, `${recordTag}_TYPE`, 'MISSING');
-      return { displaced: true };
+      return { displacedSymlink: false };
     }
     throw err;
   }
@@ -267,7 +252,7 @@ function hashFileEntry(
   } else {
     throw new Error(`Unsupported file type (must be regular file or symlink): ${relBuf.toString('utf8')}`);
   }
-  return { displaced: false };
+  return { displacedSymlink: false };
 }
 
 function readIndexEntries(realRepo) {
@@ -321,7 +306,10 @@ function hashScopedWorktree(hasher, prefix, realRepo, visited, currentHead = nul
       allowMissing: true,
       allowDirectory: true,
     });
-    if (entryRes.displaced) dirty = true;
+    // Genuine working-tree deletions already make `statusBuf` non-empty; preserve `dirty: false`
+    // for intentionally absent `skip-worktree` entries in clean sparse checkouts while still
+    // flagging symlinked-ancestor displacement as dirty.
+    if (entryRes.displacedSymlink) dirty = true;
   }
 
   updateField(hasher, `${prefix}UNTRACKED_COUNT`, String(untrackedParts.length));

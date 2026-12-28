@@ -2,7 +2,7 @@
 
 - **Status**: `PASS (Completed) | BLOCKED (Escalation — see Open Decisions)`
 - **Snapshot**: `<snapshot_hash>` (base: `<base_commit_or_unborn>`, deterministic gates: `PASSED | BLOCKED` on this exact snapshot)
-- **Confirmed Basis & Out-of-Snapshot Inputs**: `<primary basis paths + revision/content digest or task/issue ref; plus ignored/external rule file paths & digests if any>`
+- **Confirmed Basis & Out-of-Snapshot Inputs**: `<primary basis paths + revision/content digest or task/issue ref; plus ignored/external rule file paths & digests or checked absent optional rule paths>`
 - **Basis Conformance**: `Conforms | Staged | Deviation (blocked — pending owner decision) | Uncertain (blocked)` *(note consequential `Discretion` choices below)*
 - **Review Rounds**: `<N>` *(including any focused re-review or final blind pass)*
 
