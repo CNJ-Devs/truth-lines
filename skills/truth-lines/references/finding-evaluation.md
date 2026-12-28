@@ -44,7 +44,7 @@ Check these recurring failure modes before accepting or dismissing a finding:
 - **Earlier lifecycle coverage**: An apparent missing branch may already be enforced by an upstream gate, invariant, or producer state machine — trace all producers.
 - **False-green type safety**: Static type assertions and generic return types do not validate runtime inputs; check actual boundary parsing.
 - **Schema vs. producer mismatch**: Verify actual parse/strip/reject behavior against the real producer payload rather than assuming validation passes.
-- **Recurring similar findings (whack-a-mole)**: When consecutive rounds keep surfacing new defect variants in the same module or subsystem even after prior fixes go green, stop stacking local special cases — step back to audit the shared abstraction, implementation choice, or constraint boundary, and escalate a structural decision to the owner rather than patching symptoms or waiving blocking bugs.
+- **Recurring similar findings (whack-a-mole)**: When the recurring-defect escalation condition in [White-Box Review §1](whitebox-review.md#1-goal--threat-model-scoping-no-arbitrary-round-caps) fires, classify the evaluation disposition as **`await decision`** (keeping the underlying defect open) and route the structural or constraint choice to the owner rather than auto-patching symptoms or waiving blocking bugs.
 
 ## 4. Compact Traceability Record
 

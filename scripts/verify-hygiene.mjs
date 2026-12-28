@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import { execFileSync, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { isBuiltin } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -12,10 +14,20 @@ import { fromMarkdown } from 'mdast-util-from-markdown';
 import { gfmFromMarkdown } from 'mdast-util-gfm';
 import { toString as mdastToString } from 'mdast-util-to-string';
 import { gfm } from 'micromark-extension-gfm';
+import semver from 'semver';
 import YAML from 'yaml';
 
 const SKILL_REL = 'skills/truth-lines';
-const REQUIRED_PLAYBOOKS = ['align.md', 'audit.md', 'review.md', 'evaluate.md'];
+const GFM_EXTENSIONS = [gfm()];
+const GFM_MDAST_EXTENSIONS = [gfmFromMarkdown()];
+const MD_PARSE_CACHE = new Map();
+const MAX_MD_CACHE_ENTRIES = 256;
+const REQUIRED_SKILL_ROUTES = new Map([
+  ['align', 'playbooks/align.md'],
+  ['audit', 'playbooks/audit.md'],
+  ['review', 'playbooks/review.md'],
+  ['evaluate', 'playbooks/evaluate.md'],
+]);
 const REQUIRED_JSON_FILES = [
   '.claude-plugin/plugin.json',
   '.claude-plugin/marketplace.json',
@@ -31,11 +43,13 @@ const FORBIDDEN_RUNTIME_DEP_FIELDS = [
   'bundledDependencies',
 ];
 const REQUIRED_ROOT_DOCS = ['README.md', 'AGENTS.md'];
-// YAML 1.2.2 §5.1: C0 controls (except tab/LF/CR) and non-characters U+FFFE/U+FFFF are prohibited everywhere;
-// DEL (U+007F) and C1 controls (except NEL U+0085) are prohibited outside double-quoted scalars.
+// YAML 1.2.2 §5.1, §7.3.1, §7.3.2: C0 controls (except tab/LF/CR) and non-characters U+FFFE/U+FFFF are prohibited
+// everywhere; DEL (U+007F) and C1 controls (except NEL U+0085) are allowed by nb-json inside double- and single-quoted
+// scalars, and prohibited outside quoted scalars.
 const YAML_ALWAYS_PROHIBITED_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]/;
-const YAML_NON_DOUBLE_QUOTED_PROHIBITED_RE = /[\x7F\u0080-\u0084\u0086-\u009F]/;
+const YAML_UNQUOTED_PROHIBITED_RE = /[\x7F\u0080-\u0084\u0086-\u009F]/;
 const FORBIDDEN_LOADER_IDENTIFIERS = new Set(['createRequire', 'getBuiltinModule']);
+const SENSITIVE_GLOBAL_OBJECTS = new Set(['process', 'globalThis', 'global']);
 const GIT_ENV_VARS_TO_CLEAR = [
   'GIT_DIR',
   'GIT_WORK_TREE',
@@ -43,6 +57,15 @@ const GIT_ENV_VARS_TO_CLEAR = [
   'GIT_INDEX_FILE',
   'GIT_OBJECT_DIRECTORY',
   'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_NAMESPACE',
+  'GIT_SUPER_PREFIX',
+  'GIT_PREFIX',
+  'GIT_LITERAL_PATHSPECS',
+  'GIT_GLOB_PATHSPECS',
+  'GIT_NOGLOB_PATHSPECS',
+  'GIT_ICASE_PATHSPECS',
+  'GIT_CONFIG_PARAMETERS',
+  'GIT_CONFIG_COUNT',
 ];
 const SEMVER_RE =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
@@ -53,9 +76,9 @@ const NEUTRAL_LAYER_CASE_SENSITIVE_RE = /\bHEAD\b/;
 const SKILL_WIDE_FORBIDDEN_RE =
   /\b(iplex|ipscout|ipvise|upfledge|AskUserQuestion|request_user_input_async|clock\.sleep|CLAUDE\.md)\b/i;
 // Catch macOS (/Users/<name>), Linux (/home/<name>), and Windows (C:\Users\<name>) home paths
-// while keeping lowercase web routes like `/users/123` exempt.
+// (Unicode-aware) while keeping lowercase web routes like `/users/123` exempt.
 const LOCAL_USER_PATH_RE =
-  /(?:\/Users\/[^\s/"'`\\<>]+|\/home\/[A-Za-z0-9._-]+|[A-Za-z]:\\[Uu]sers\\[^\s/"'`\\<>]+)/;
+  /(?:\/Users\/[^\s/"'`\\<>]+|\/home\/[^\s/"'`\\<>]+|[A-Za-z]:\\[Uu]sers\\[^\s/"'`\\<>]+)/u;
 const EXTERNAL_URL_RE = /^(?:https?:\/\/|mailto:)/i;
 
 const ALLOWED_DAG_TARGETS = {
@@ -77,6 +100,12 @@ function isMainScript(metaUrl) {
 
 function isPlainObject(v) {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+function isSafeRelativeManifestPath(p) {
+  if (typeof p !== 'string' || !p.startsWith('./') || p.includes('\\') || p.includes('\0')) return false;
+  const parts = p.split('/');
+  return !parts.includes('..');
 }
 
 function hasForbiddenDepValue(val) {
@@ -157,13 +186,16 @@ function extractStaticStringArg(node) {
   return { ok: false };
 }
 
-function extractStaticKey(node) {
+function extractStaticKey(node, constBindings = null) {
   const direct = extractStaticStringArg(node);
   if (direct.ok) return direct;
   if (!node) return { ok: false };
+  if (node.type === 'Identifier' && constBindings && constBindings.has(node.name)) {
+    return { ok: true, value: constBindings.get(node.name) };
+  }
   if (node.type === 'BinaryExpression' && node.operator === '+') {
-    const left = extractStaticKey(node.left);
-    const right = extractStaticKey(node.right);
+    const left = extractStaticKey(node.left, constBindings);
+    const right = extractStaticKey(node.right, constBindings);
     if (left.ok && right.ok) return { ok: true, value: left.value + right.value };
   }
   if (node.type === 'TemplateLiteral') {
@@ -173,7 +205,7 @@ function extractStaticKey(node) {
       if (typeof cooked !== 'string') return { ok: false };
       out += cooked;
       if (i < node.expressions.length) {
-        const expr = extractStaticKey(node.expressions[i]);
+        const expr = extractStaticKey(node.expressions[i], constBindings);
         if (!expr.ok) return { ok: false };
         out += expr.value;
       }
@@ -183,12 +215,84 @@ function extractStaticKey(node) {
   return { ok: false };
 }
 
-function isRequireCallee(callee) {
+function collectPatternIdentifiers(pattern, counts) {
+  if (!pattern) return;
+  if (pattern.type === 'Identifier') {
+    counts.set(pattern.name, (counts.get(pattern.name) || 0) + 1);
+  } else if (pattern.type === 'AssignmentPattern') {
+    collectPatternIdentifiers(pattern.left, counts);
+  } else if (pattern.type === 'RestElement') {
+    collectPatternIdentifiers(pattern.argument, counts);
+  } else if (pattern.type === 'ArrayPattern') {
+    for (const el of pattern.elements) collectPatternIdentifiers(el, counts);
+  } else if (pattern.type === 'ObjectPattern') {
+    for (const prop of pattern.properties) {
+      if (prop.type === 'Property') collectPatternIdentifiers(prop.value, counts);
+      else if (prop.type === 'RestElement') collectPatternIdentifiers(prop.argument, counts);
+    }
+  }
+}
+
+function collectImmutableConstStrings(ast) {
+  const bindingCounts = new Map();
+  const constDecls = [];
+  walk.full(ast, node => {
+    if (node.type === 'VariableDeclaration') {
+      for (const decl of node.declarations) {
+        collectPatternIdentifiers(decl.id, bindingCounts);
+        if (node.kind === 'const' && decl.id?.type === 'Identifier' && decl.init) {
+          constDecls.push({ name: decl.id.name, init: decl.init });
+        }
+      }
+    } else if (node.type === 'FunctionDeclaration' || node.type === 'FunctionExpression' || node.type === 'ArrowFunctionExpression') {
+      if (node.id?.type === 'Identifier') {
+        bindingCounts.set(node.id.name, (bindingCounts.get(node.id.name) || 0) + 1);
+      }
+      for (const param of node.params || []) collectPatternIdentifiers(param, bindingCounts);
+    } else if (node.type === 'ClassDeclaration' || node.type === 'ClassExpression') {
+      if (node.id?.type === 'Identifier') {
+        bindingCounts.set(node.id.name, (bindingCounts.get(node.id.name) || 0) + 1);
+      }
+    } else if (node.type === 'CatchClause' && node.param) {
+      collectPatternIdentifiers(node.param, bindingCounts);
+    } else if (node.type === 'ImportDeclaration') {
+      for (const spec of node.specifiers || []) {
+        if (spec.local?.type === 'Identifier') {
+          bindingCounts.set(spec.local.name, (bindingCounts.get(spec.local.name) || 0) + 1);
+        }
+      }
+    } else if (node.type === 'AssignmentExpression') {
+      collectPatternIdentifiers(node.left, bindingCounts);
+    } else if ((node.type === 'ForInStatement' || node.type === 'ForOfStatement') && node.left?.type !== 'VariableDeclaration') {
+      collectPatternIdentifiers(node.left, bindingCounts);
+    } else if (node.type === 'UpdateExpression' && node.argument?.type === 'Identifier') {
+      bindingCounts.set(node.argument.name, (bindingCounts.get(node.argument.name) || 0) + 1);
+    }
+  });
+
+  const resolved = new Map();
+  const candidates = constDecls.filter(d => bindingCounts.get(d.name) === 1);
+  for (let pass = 0; pass < 16; pass += 1) {
+    let progress = false;
+    for (const { name, init } of candidates) {
+      if (resolved.has(name)) continue;
+      const val = extractStaticKey(init, resolved);
+      if (val.ok) {
+        resolved.set(name, val.value);
+        progress = true;
+      }
+    }
+    if (!progress) break;
+  }
+  return resolved;
+}
+
+function isRequireCallee(callee, constBindings = null) {
   if (!callee) return false;
-  if (callee.type === 'ChainExpression') return isRequireCallee(callee.expression);
+  if (callee.type === 'ChainExpression') return isRequireCallee(callee.expression, constBindings);
   if (callee.type === 'Identifier' && callee.name === 'require') return true;
   if (callee.type === 'SequenceExpression' && callee.expressions.length > 0) {
-    return isRequireCallee(callee.expressions[callee.expressions.length - 1]);
+    return isRequireCallee(callee.expressions[callee.expressions.length - 1], constBindings);
   }
   if (callee.type === 'MemberExpression') {
     const obj = callee.object;
@@ -196,22 +300,45 @@ function isRequireCallee(callee) {
     if (!isGlobal) return false;
     if (!callee.computed && callee.property?.type === 'Identifier' && callee.property.name === 'require') return true;
     if (callee.computed) {
-      const prop = extractStaticKey(callee.property);
+      const prop = extractStaticKey(callee.property, constBindings);
       if (prop.ok && prop.value === 'require') return true;
     }
   }
   return false;
 }
 
-function checkZeroExternalImports(absFile, realSkillRoot, rel, raw, errors) {
-  let ast;
-  try {
-    ast = acorn.parse(raw, { ecmaVersion: 'latest', sourceType: 'module', allowHashBang: true });
-  } catch (err) {
-    errors.push(`${rel}: JS parse error (${err.message})`);
-    return;
-  }
+const verifiedMjsSyntaxCache = new Set();
+const MAX_SYNTAX_CACHE_ENTRIES = 1024;
 
+function checkJsSyntaxWithNode(absFile, rel, raw, errors) {
+  const isMjs = absFile.endsWith('.mjs');
+  let digest = null;
+  if (isMjs) {
+    digest = crypto.createHash('sha256').update(raw).digest('hex');
+    if (verifiedMjsSyntaxCache.has(digest)) return;
+  }
+  try {
+    execFileSync(process.execPath, ['--check', absFile], { stdio: 'pipe' });
+    if (digest) {
+      if (verifiedMjsSyntaxCache.size >= MAX_SYNTAX_CACHE_ENTRIES) verifiedMjsSyntaxCache.clear();
+      verifiedMjsSyntaxCache.add(digest);
+    }
+  } catch (err) {
+    errors.push(`JS syntax error in ${rel}: ${err.stderr?.toString('utf8').trim() || err.message}`);
+  }
+}
+function checkDecodedJsPrivacy(ast, rel, errors) {
+  walk.full(ast, node => {
+    if (node.type === 'Literal' && typeof node.value === 'string') {
+      checkPrivacyLeaks(rel, node.value, errors);
+    } else if (node.type === 'TemplateElement' && typeof node.value?.cooked === 'string') {
+      checkPrivacyLeaks(rel, node.value.cooked, errors);
+    }
+  });
+}
+
+function checkZeroExternalImports(ast, absFile, realSkillRoot, rel, errors) {
+  const constBindings = collectImmutableConstStrings(ast);
   const specs = [];
   walk.simple(ast, {
     ImportDeclaration(node) {
@@ -248,7 +375,7 @@ function checkZeroExternalImports(absFile, realSkillRoot, rel, raw, errors) {
       if (typeof node.source?.value === 'string') specs.push(node.source.value);
     },
     ImportExpression(node) {
-      const arg = extractStaticStringArg(node.source);
+      const arg = extractStaticKey(node.source, constBindings);
       if (arg.ok) {
         specs.push(arg.value);
       } else {
@@ -261,15 +388,24 @@ function checkZeroExternalImports(absFile, realSkillRoot, rel, raw, errors) {
       }
     },
     MemberExpression(node) {
-      const propName = node.computed
-        ? (() => {
-            const prop = extractStaticKey(node.property);
-            return prop.ok ? prop.value : null;
-          })()
+      const staticProp = node.computed
+        ? extractStaticKey(node.property, constBindings)
         : node.property?.type === 'Identifier'
-          ? node.property.name
-          : null;
-      if (!propName) return;
+          ? { ok: true, value: node.property.name }
+          : { ok: false };
+      if (!staticProp.ok) {
+        if (
+          node.computed &&
+          node.object?.type === 'Identifier' &&
+          SENSITIVE_GLOBAL_OBJECTS.has(node.object.name)
+        ) {
+          errors.push(
+            `${rel}: dynamic computed property lookup on ${node.object.name} forbidden in self-contained skill script`
+          );
+        }
+        return;
+      }
+      const propName = staticProp.value;
       if (FORBIDDEN_LOADER_IDENTIFIERS.has(propName)) {
         errors.push(`${rel}: dynamic module loader API (${propName}) forbidden in self-contained skill script`);
       } else if (
@@ -285,7 +421,7 @@ function checkZeroExternalImports(absFile, realSkillRoot, rel, raw, errors) {
         if (prop.type !== 'Property') continue;
         const name = prop.computed
           ? (() => {
-              const k = extractStaticKey(prop.key);
+              const k = extractStaticKey(prop.key, constBindings);
               return k.ok ? k.value : null;
             })()
           : prop.key?.type === 'Identifier'
@@ -311,14 +447,14 @@ function checkZeroExternalImports(absFile, realSkillRoot, rel, raw, errors) {
         }
         return;
       }
-      const key = extractStaticKey(node.key);
+      const key = extractStaticKey(node.key, constBindings);
       if (key.ok && FORBIDDEN_LOADER_IDENTIFIERS.has(key.value)) {
         errors.push(`${rel}: dynamic module loader API (${key.value}) forbidden in self-contained skill script`);
       }
     },
     CallExpression(node) {
-      if (!isRequireCallee(node.callee)) return;
-      const arg = node.arguments.length === 1 ? extractStaticStringArg(node.arguments[0]) : { ok: false };
+      if (!isRequireCallee(node.callee, constBindings)) return;
+      const arg = node.arguments.length === 1 ? extractStaticKey(node.arguments[0], constBindings) : { ok: false };
       if (arg.ok) {
         specs.push(arg.value);
       } else {
@@ -332,15 +468,22 @@ function checkZeroExternalImports(absFile, realSkillRoot, rel, raw, errors) {
       errors.push(`${rel}: node:module loader import forbidden in self-contained skill script (${JSON.stringify(spec)})`);
       continue;
     }
-    if (spec.startsWith('node:')) continue;
+    if (spec.startsWith('node:')) {
+      if (!isBuiltin(spec)) {
+        errors.push(`${rel}: unknown or unsupported Node built-in import (${JSON.stringify(spec)})`);
+      }
+      continue;
+    }
     if (spec.startsWith('./') || spec.startsWith('../')) {
-      // Enforce BOTH filesystem (CommonJS) and ESM URL containment so neither ./#/../ nor ./%2E%2E/ can escape
+      // Enforce BOTH filesystem (CommonJS) and ESM URL containment so neither ./#/../ nor ./%2E%2E/ can escape,
+      // and require the resolved relative target to exist as a regular non-symlink file inside the skill tree.
       const fsResolvedRaw = path.resolve(path.dirname(absFile), spec);
       const fsResolved = fs.existsSync(fsResolvedRaw) ? fs.realpathSync(fsResolvedRaw) : fsResolvedRaw;
+      let urlResolvedRaw;
       let urlResolved;
       try {
-        urlResolved = fileURLToPath(new URL(spec, pathToFileURL(absFile)));
-        if (fs.existsSync(urlResolved)) urlResolved = fs.realpathSync(urlResolved);
+        urlResolvedRaw = fileURLToPath(new URL(spec, pathToFileURL(absFile)));
+        urlResolved = fs.existsSync(urlResolvedRaw) ? fs.realpathSync(urlResolvedRaw) : urlResolvedRaw;
       } catch {
         errors.push(`${rel}: malformed relative import specifier (${JSON.stringify(spec)})`);
         continue;
@@ -349,6 +492,12 @@ function checkZeroExternalImports(absFile, realSkillRoot, rel, raw, errors) {
       const urlInside = urlResolved === realSkillRoot || urlResolved.startsWith(realSkillRoot + path.sep);
       if (!fsInside || !urlInside) {
         errors.push(`${rel}: relative import escapes self-contained ${SKILL_REL}/ (${JSON.stringify(spec)})`);
+        continue;
+      }
+      const targetExists = fs.existsSync(urlResolvedRaw);
+      const targetLstat = targetExists ? fs.lstatSync(urlResolvedRaw) : null;
+      if (!targetLstat || targetLstat.isSymbolicLink() || !targetLstat.isFile()) {
+        errors.push(`${rel}: relative import target does not exist or is not a regular file (${JSON.stringify(spec)})`);
       }
       continue;
     }
@@ -420,7 +569,12 @@ function checkJsonDuplicateKeysAndPrivacy(rel, raw, errors, { localPathsOnly = f
 }
 
 function buildSanitizedGitEnv() {
-  const env = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' };
+  const env = {
+    ...process.env,
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_CONFIG_SYSTEM: '/dev/null',
+    GIT_CONFIG_NOSYSTEM: '1',
+  };
   for (const key of GIT_ENV_VARS_TO_CLEAR) delete env[key];
   return env;
 }
@@ -439,27 +593,125 @@ function getSharedBareGitDir() {
   return sharedBareGitDir;
 }
 
+function parseMarkdownPure(mdBody) {
+  const key = crypto.createHash('sha256').update(mdBody).digest('hex');
+  const cached = MD_PARSE_CACHE.get(key);
+  if (cached) return cached;
+
+  const tree = fromMarkdown(mdBody, {
+    extensions: GFM_EXTENSIONS,
+    mdastExtensions: GFM_MDAST_EXTENSIONS,
+  });
+
+  const slugger = new GithubSlugger();
+  const anchors = new Set();
+  const links = [];
+  const tableRows = [];
+  const htmlLines = [];
+  const emptyLinkLines = [];
+  const decodedTexts = [];
+  const seenLinks = new Set();
+  const addLink = (relLine, href) => {
+    const linkKey = `${relLine}\0${href}`;
+    if (!seenLinks.has(linkKey)) {
+      seenLinks.add(linkKey);
+      links.push([relLine, href]);
+    }
+  };
+
+  const definitions = new Map();
+  const defStack = [tree];
+  while (defStack.length > 0) {
+    const cur = defStack.pop();
+    if (cur.type === 'definition' && typeof cur.identifier === 'string' && cur.url) {
+      if (!definitions.has(cur.identifier)) definitions.set(cur.identifier, cur.url);
+    }
+    if (Array.isArray(cur.children)) {
+      for (let j = cur.children.length - 1; j >= 0; j -= 1) defStack.push(cur.children[j]);
+    }
+  }
+
+  const collectUrlsInSubtree = rootNode => {
+    const urls = [];
+    const subStack = [rootNode];
+    while (subStack.length > 0) {
+      const cur = subStack.pop();
+      if (cur.type === 'link' && cur.url) {
+        urls.push(cur.url);
+      } else if (cur.type === 'linkReference' && typeof cur.identifier === 'string') {
+        const defUrl = definitions.get(cur.identifier);
+        if (defUrl) urls.push(defUrl);
+      }
+      if (Array.isArray(cur.children)) {
+        for (let j = cur.children.length - 1; j >= 0; j -= 1) subStack.push(cur.children[j]);
+      }
+    }
+    return urls;
+  };
+
+  const stack = [tree];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    const relLine = node.position?.start?.line || 1;
+    if (node.type === 'heading') {
+      anchors.add(slugger.slug(mdastToString(node, { includeImageAlt: false })));
+    } else if (node.type === 'tableRow' && Array.isArray(node.children) && node.children.length > 0) {
+      tableRows.push({
+        firstCellText: mdastToString(node.children[0], { includeImageAlt: false }),
+        urls: collectUrlsInSubtree(node),
+      });
+    } else if (node.type === 'html') {
+      htmlLines.push(relLine);
+    } else if (node.type === 'link' || node.type === 'definition' || node.type === 'image') {
+      if (!node.url) {
+        emptyLinkLines.push(relLine);
+      } else {
+        addLink(relLine, node.url);
+        decodedTexts.push(node.url);
+        const decUrl = safeDecode(node.url);
+        if (decUrl.ok && decUrl.value !== node.url) decodedTexts.push(decUrl.value);
+      }
+      if (typeof node.title === 'string') decodedTexts.push(node.title);
+      if (typeof node.alt === 'string') decodedTexts.push(node.alt);
+    } else if (
+      (node.type === 'text' || node.type === 'code' || node.type === 'inlineCode') &&
+      typeof node.value === 'string'
+    ) {
+      decodedTexts.push(node.value);
+    }
+    if (Array.isArray(node.children)) {
+      for (let idx = node.children.length - 1; idx >= 0; idx -= 1) {
+        stack.push(node.children[idx]);
+      }
+    }
+  }
+
+  const parsed = { anchors, links, tableRows, htmlLines, emptyLinkLines, decodedTexts };
+  if (MD_PARSE_CACHE.size >= MAX_MD_CACHE_ENTRIES) MD_PARSE_CACHE.clear();
+  MD_PARSE_CACHE.set(key, parsed);
+  return parsed;
+}
+
 function verifyEffectiveGitignore(root, skillFiles, errors) {
   const gitignorePath = path.join(root, '.gitignore');
   if (!fs.existsSync(gitignorePath)) {
     errors.push('Missing required root .gitignore (must ignore node_modules/)');
     return;
   }
-  const hasGitDir = fs.existsSync(path.join(root, '.git'));
-  const gitArgs = hasGitDir
-    ? ['-C', root, '-c', 'core.excludesFile=/dev/null', 'check-ignore', '--no-index', '-z', '--stdin']
-    : [
-        '--git-dir',
-        getSharedBareGitDir(),
-        '--work-tree',
-        root,
-        '-c',
-        'core.excludesFile=/dev/null',
-        'check-ignore',
-        '--no-index',
-        '-z',
-        '--stdin',
-      ];
+  // Always evaluate tracked .gitignore rules against a controlled bare Git dir so machine-local
+  // .git/info/exclude files cannot mask missing ignore rules or perturb results.
+  const gitArgs = [
+    '--git-dir',
+    getSharedBareGitDir(),
+    '--work-tree',
+    root,
+    '-c',
+    'core.excludesFile=/dev/null',
+    'check-ignore',
+    '--no-index',
+    '-z',
+    '--stdin',
+  ];
   const mustIgnoreProbes = ['node_modules/', 'node_modules/pkg/package.json', 'node_modules/pkg/index.js'];
   const governanceProbes = ['.ofidd/.gitignore', '.ofidd/config.json', '.ofidd/scripts/rollback-check.mjs'].filter(p =>
     fs.existsSync(path.join(root, p))
@@ -541,16 +793,23 @@ export function verifyRepo(repoRoot) {
   for (const f of jsFiles) {
     const rel = path.relative(root, f).replace(/\\/g, '/');
     const raw = fs.readFileSync(f, 'utf8');
-    if (!PRIVACY_SCAN_SKIP_JS.has(rel)) {
+    const isSkillScript = skillRootValid && skillScriptSet.has(fs.realpathSync(f));
+    const checkPrivacy = !PRIVACY_SCAN_SKIP_JS.has(rel);
+    if (checkPrivacy) {
       checkPrivacyLeaks(rel, raw, errors);
     }
-    try {
-      execFileSync(process.execPath, ['--check', f], { stdio: 'pipe' });
-    } catch (err) {
-      errors.push(`JS syntax error in ${rel}: ${err.stderr?.toString('utf8').trim() || err.message}`);
-    }
-    if (skillRootValid && skillScriptSet.has(fs.realpathSync(f))) {
-      checkZeroExternalImports(f, realSkillRoot, rel, raw, errors);
+    checkJsSyntaxWithNode(f, rel, raw, errors);
+    if (checkPrivacy || isSkillScript) {
+      let ast = null;
+      try {
+        ast = acorn.parse(raw, { ecmaVersion: 'latest', sourceType: 'module', allowHashBang: true });
+      } catch (err) {
+        errors.push(`${rel}: JS parse error (${err.message})`);
+      }
+      if (ast) {
+        if (checkPrivacy) checkDecodedJsPrivacy(ast, rel, errors);
+        if (isSkillScript) checkZeroExternalImports(ast, f, realSkillRoot, rel, errors);
+      }
     }
   }
 
@@ -606,7 +865,7 @@ export function verifyRepo(repoRoot) {
       if (!isPlainObject(lockParsed)) {
         errors.push('package-lock.json must be a JSON object');
       } else {
-        checkDecodedPrivacyLeaks('package-lock.json', lockParsed, errors, { localPathsOnly: true });
+        checkJsonDuplicateKeysAndPrivacy('package-lock.json', lockRaw, errors, { localPathsOnly: true });
         if (typeof lockParsed.lockfileVersion !== 'number' || lockParsed.lockfileVersion < 2) {
           errors.push('package-lock.json must declare lockfileVersion >= 2');
         }
@@ -641,6 +900,17 @@ export function verifyRepo(repoRoot) {
                 (directEntry.dev !== true && directEntry.devOptional !== true)
               ) {
                 errors.push(`package-lock.json missing valid dev entry for declared dependency "node_modules/${depName}"`);
+              } else {
+                const declaredRange = declaredDevDeps[depName];
+                if (
+                  typeof declaredRange !== 'string' ||
+                  semver.validRange(declaredRange) === null ||
+                  !semver.satisfies(directEntry.version, declaredRange)
+                ) {
+                  errors.push(
+                    `package-lock.json resolved version for "${depName}" (${directEntry.version}) does not satisfy declared range (${JSON.stringify(declaredRange)})`
+                  );
+                }
               }
             }
           }
@@ -677,11 +947,19 @@ export function verifyRepo(repoRoot) {
     if (!Array.isArray(plugin.skills) || !plugin.skills.includes('./skills/truth-lines')) {
       errors.push(`.claude-plugin/plugin.json skills must include "./skills/truth-lines"`);
     } else {
+      const seenSkillEntries = new Set();
       for (const entry of plugin.skills) {
-        if (typeof entry !== 'string' || !entry.trim()) {
-          errors.push(`.claude-plugin/plugin.json skills entries must be non-empty strings (got ${JSON.stringify(entry)})`);
+        if (!isSafeRelativeManifestPath(entry)) {
+          errors.push(
+            `.claude-plugin/plugin.json skills entries must be relative "./" paths without parent traversal (got ${JSON.stringify(entry)})`
+          );
           continue;
         }
+        if (seenSkillEntries.has(entry)) {
+          errors.push(`.claude-plugin/plugin.json contains duplicate skill entry: ${entry}`);
+          continue;
+        }
+        seenSkillEntries.add(entry);
         const entryAbs = path.resolve(root, entry);
         if (!fs.existsSync(entryAbs)) {
           errors.push(`.claude-plugin/plugin.json skill path does not exist: ${entry}`);
@@ -716,20 +994,58 @@ export function verifyRepo(repoRoot) {
 
   const marketplace = parsedJson.get('.claude-plugin/marketplace.json');
   if (marketplace) {
-    const entry = Array.isArray(marketplace.plugins)
-      ? marketplace.plugins.find(p => isPlainObject(p) && p.name === 'truth-lines')
-      : null;
-    if (!entry) {
-      errors.push(`.claude-plugin/marketplace.json must list a "truth-lines" plugin entry`);
+    if (typeof marketplace.name !== 'string' || !marketplace.name.trim()) {
+      errors.push(`.claude-plugin/marketplace.json must declare a non-empty "name"`);
+    }
+    if (!isPlainObject(marketplace.owner) || typeof marketplace.owner.name !== 'string' || !marketplace.owner.name.trim()) {
+      errors.push(`.claude-plugin/marketplace.json must declare "owner.name" as a non-empty string`);
+    }
+    if (!Array.isArray(marketplace.plugins) || marketplace.plugins.length === 0) {
+      errors.push(`.claude-plugin/marketplace.json must declare a non-empty "plugins" array`);
     } else {
-      if (typeof entry.version !== 'string' || !SEMVER_RE.test(entry.version)) {
-        errors.push(`.claude-plugin/marketplace.json plugin entry must declare a valid semver version`);
-      } else if (plugin && entry.version !== plugin.version) {
-        errors.push(`Plugin version mismatch: plugin.json (${plugin.version}) != marketplace.json (${entry.version})`);
+      const seenPluginNames = new Set();
+      let truthLinesEntry = null;
+      for (const p of marketplace.plugins) {
+        if (!isPlainObject(p) || typeof p.name !== 'string' || !p.name.trim()) {
+          errors.push(`.claude-plugin/marketplace.json plugin entry must be an object with a non-empty "name"`);
+          continue;
+        }
+        if (seenPluginNames.has(p.name)) {
+          errors.push(`.claude-plugin/marketplace.json contains duplicate plugin entry: ${p.name}`);
+        }
+        seenPluginNames.add(p.name);
+        if (typeof p.version !== 'string' || !SEMVER_RE.test(p.version)) {
+          errors.push(`.claude-plugin/marketplace.json plugin entry "${p.name}" must declare a valid semver version`);
+        }
+        if (!isSafeRelativeManifestPath(p.source)) {
+          errors.push(
+            `.claude-plugin/marketplace.json plugin "${p.name}" source must be a relative "./" path without parent traversal (got ${JSON.stringify(p.source)})`
+          );
+        } else {
+          const resolvedSource = path.resolve(root, p.source);
+          if (!fs.existsSync(resolvedSource)) {
+            errors.push(`.claude-plugin/marketplace.json plugin "${p.name}" source does not exist: ${p.source}`);
+          } else {
+            const realSource = fs.realpathSync(resolvedSource);
+            const sourcePluginJson = path.join(realSource, '.claude-plugin/plugin.json');
+            if (
+              (realSource !== root && !realSource.startsWith(root + path.sep)) ||
+              !fs.existsSync(sourcePluginJson) ||
+              fs.lstatSync(sourcePluginJson).isSymbolicLink() ||
+              !fs.lstatSync(sourcePluginJson).isFile()
+            ) {
+              errors.push(
+                `.claude-plugin/marketplace.json plugin "${p.name}" source does not resolve to a contained plugin.json: ${p.source}`
+              );
+            }
+          }
+        }
+        if (p.name === 'truth-lines') truthLinesEntry = p;
       }
-      const resolvedSource = typeof entry.source === 'string' ? path.resolve(root, entry.source) : null;
-      if (!resolvedSource || !fs.existsSync(path.join(resolvedSource, '.claude-plugin/plugin.json'))) {
-        errors.push(`.claude-plugin/marketplace.json plugin source does not resolve to plugin.json: ${entry.source}`);
+      if (!truthLinesEntry) {
+        errors.push(`.claude-plugin/marketplace.json must list a "truth-lines" plugin entry`);
+      } else if (plugin && typeof truthLinesEntry.version === 'string' && SEMVER_RE.test(truthLinesEntry.version) && truthLinesEntry.version !== plugin.version) {
+        errors.push(`Plugin version mismatch: plugin.json (${plugin.version}) != marketplace.json (${truthLinesEntry.version})`);
       }
     }
   }
@@ -770,11 +1086,11 @@ export function verifyRepo(repoRoot) {
         errors.push(`${SKILL_REL}/SKILL.md YAML frontmatter warning: ${doc.warnings[0].message}`);
       } else {
         let yamlAstValid = true;
-        const doubleQuotedRanges = [];
+        const quotedScalarRanges = [];
         YAML.visit(doc, {
           Scalar(_, node) {
-            if (node.type === 'QUOTE_DOUBLE' && Array.isArray(node.range)) {
-              doubleQuotedRanges.push([node.range[0], node.range[1]]);
+            if ((node.type === 'QUOTE_DOUBLE' || node.type === 'QUOTE_SINGLE') && Array.isArray(node.range)) {
+              quotedScalarRanges.push([node.range[0], node.range[1]]);
             }
           },
           Map(_, map) {
@@ -803,18 +1119,18 @@ export function verifyRepo(repoRoot) {
             }
           },
         });
-        // YAML 1.2.2 §5.1: reject DEL (U+007F) and C1 controls (except NEL U+0085) anywhere outside double-quoted scalars
-        doubleQuotedRanges.sort((a, b) => a[0] - b[0]);
+        // YAML 1.2.2 §5.1, §7.3.1, §7.3.2: reject DEL (U+007F) and C1 controls (except NEL U+0085) outside quoted scalars
+        quotedScalarRanges.sort((a, b) => a[0] - b[0]);
         let cursor = 0;
-        for (const [start, end] of doubleQuotedRanges) {
-          if (start > cursor && YAML_NON_DOUBLE_QUOTED_PROHIBITED_RE.test(fm.fmBody.slice(cursor, start))) {
+        for (const [start, end] of quotedScalarRanges) {
+          if (start > cursor && YAML_UNQUOTED_PROHIBITED_RE.test(fm.fmBody.slice(cursor, start))) {
             yamlAstValid = false;
             errors.push(`${SKILL_REL}/SKILL.md YAML frontmatter contains prohibited non-printable control character`);
             break;
           }
           cursor = Math.max(cursor, end);
         }
-        if (yamlAstValid && cursor < fm.fmBody.length && YAML_NON_DOUBLE_QUOTED_PROHIBITED_RE.test(fm.fmBody.slice(cursor))) {
+        if (yamlAstValid && cursor < fm.fmBody.length && YAML_UNQUOTED_PROHIBITED_RE.test(fm.fmBody.slice(cursor))) {
           yamlAstValid = false;
           errors.push(`${SKILL_REL}/SKILL.md YAML frontmatter contains prohibited non-printable control character`);
         }
@@ -845,13 +1161,10 @@ export function verifyRepo(repoRoot) {
         }
       }
     }
-    for (const pb of REQUIRED_PLAYBOOKS) {
-      const pbPath = path.join(skillRoot, 'playbooks', pb);
+    for (const expectedTarget of REQUIRED_SKILL_ROUTES.values()) {
+      const pbPath = path.join(skillRoot, expectedTarget);
       if (!fs.existsSync(pbPath)) {
-        errors.push(`Missing required playbook: ${SKILL_REL}/playbooks/${pb}`);
-      }
-      if (!raw.includes(`playbooks/${pb}`)) {
-        errors.push(`${SKILL_REL}/SKILL.md must route to playbooks/${pb}`);
+        errors.push(`Missing required playbook: ${SKILL_REL}/${expectedTarget}`);
       }
     }
   }
@@ -893,46 +1206,18 @@ export function verifyRepo(repoRoot) {
       }
     }
 
-    const tree = fromMarkdown(mdBody, {
-      extensions: [gfm()],
-      mdastExtensions: [gfmFromMarkdown()],
-    });
-
-    const slugger = new GithubSlugger();
-    const anchors = new Set();
-    const links = [];
-    const seenLinks = new Set();
-    const addLink = (lineNo, href) => {
-      const key = `${lineNo}\0${href}`;
-      if (!seenLinks.has(key)) {
-        seenLinks.add(key);
-        links.push([lineNo, href]);
-      }
-    };
-
-    const stack = [tree];
-    while (stack.length > 0) {
-      const node = stack.pop();
-      const lineNo = (node.position?.start?.line || 1) + bodyLineOffset;
-      if (node.type === 'heading') {
-        anchors.add(slugger.slug(mdastToString(node, { includeImageAlt: false })));
-      } else if (node.type === 'html') {
-        errors.push(`${rel}:${lineNo}: raw HTML is not allowed in repository Markdown`);
-      } else if (node.type === 'link' || node.type === 'definition' || node.type === 'image') {
-        if (!node.url) {
-          errors.push(`${rel}:${lineNo}: empty link destination not allowed`);
-        } else {
-          addLink(lineNo, node.url);
-        }
-      }
-      if (Array.isArray(node.children)) {
-        for (let idx = node.children.length - 1; idx >= 0; idx -= 1) {
-          stack.push(node.children[idx]);
-        }
-      }
+    const parsed = parseMarkdownPure(mdBody);
+    for (const relLine of parsed.htmlLines) {
+      errors.push(`${rel}:${relLine + bodyLineOffset}: raw HTML is not allowed in repository Markdown`);
     }
-
-    const info = { raw, lines, anchors, links };
+    for (const relLine of parsed.emptyLinkLines) {
+      errors.push(`${rel}:${relLine + bodyLineOffset}: empty link destination not allowed`);
+    }
+    for (const text of parsed.decodedTexts) {
+      checkPrivacyLeaks(rel, text, errors);
+    }
+    const links = parsed.links.map(([relLine, href]) => [relLine + bodyLineOffset, href]);
+    const info = { raw, lines, anchors: parsed.anchors, links, tableRows: parsed.tableRows };
     scanCache.set(realAbs, info);
     return info;
   }
@@ -979,7 +1264,13 @@ export function verifyRepo(repoRoot) {
 
     // Link, anchor, canonical containment, and one-way DAG check
     for (const [lineNo, rawHref] of info.links) {
-      if (EXTERNAL_URL_RE.test(rawHref)) continue;
+      if (EXTERNAL_URL_RE.test(rawHref)) {
+        if (srcLayer === 'skill') {
+          dagViolations += 1;
+          errors.push(`${rel}:${lineNo}: external link forbidden in self-contained ${SKILL_REL}/SKILL.md (${rawHref})`);
+        }
+        continue;
+      }
       const hashIdx = rawHref.indexOf('#');
       const filePart = hashIdx === -1 ? rawHref : rawHref.slice(0, hashIdx);
       const hashPart = hashIdx === -1 ? '' : rawHref.slice(hashIdx + 1);
@@ -1044,6 +1335,39 @@ export function verifyRepo(repoRoot) {
           errors.push(`${rel}:${lineNo}: DAG violation (${srcLayer} -> ${dstLayer} via ${rawHref})`);
         }
         skillGraph.get(relFromSkill).add(targetRelFromSkill);
+      }
+    }
+  }
+
+  // Validate required SKILL.md mode routing from the parsed AST link graph and mode routing table
+  if (realSkillMd && scanCache.has(realSkillMd)) {
+    const skillEdges = skillGraph.get('SKILL.md') || new Set();
+    const skillInfo = scanCache.get(realSkillMd);
+    for (const [mode, expectedTarget] of REQUIRED_SKILL_ROUTES.entries()) {
+      if (!skillEdges.has(expectedTarget)) {
+        errors.push(`${SKILL_REL}/SKILL.md must link to ${expectedTarget}`);
+      }
+      const modeRe = new RegExp(`\\b${mode}\\b`, 'i');
+      const matchingRows = skillInfo.tableRows.filter(row => modeRe.test(row.firstCellText));
+      if (matchingRows.length === 0) {
+        errors.push(`${SKILL_REL}/SKILL.md mode table missing route row for "${mode}"`);
+      } else {
+        for (const row of matchingRows) {
+          const resolvedRowTargets = row.urls
+            .filter(u => !EXTERNAL_URL_RE.test(u))
+            .map(u => {
+              const fp = u.split('#')[0].split('?')[0];
+              if (!fp) return '';
+              const dec = safeDecode(fp);
+              if (!dec.ok) return '';
+              const resolved = path.resolve(realSkillRoot, dec.value);
+              return path.relative(realSkillRoot, resolved).replace(/\\/g, '/');
+            })
+            .filter(Boolean);
+          if (!resolvedRowTargets.includes(expectedTarget) || resolvedRowTargets.some(t => t !== expectedTarget)) {
+            errors.push(`${SKILL_REL}/SKILL.md mode "${mode}" row must link exclusively to ${expectedTarget}`);
+          }
+        }
       }
     }
   }

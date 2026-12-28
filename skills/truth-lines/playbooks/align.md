@@ -8,7 +8,8 @@ Goal: Turn an ambiguous request or rough draft into a crisp, unambiguous pre-cod
 
 1. **Size the Alignment Effort First**
    - Inspect the request and relevant live code/schemas read-only.
-   - Apply the progressive sizing table in [Pre-Code Basis Practice §1](../references/basis-practice.md#1-progressive-sizing-when-to-prepare-which-dimension):
+   - Inspect active repository rules per [Review Runtime §4](../harness/review-runtime.md#4-repository-local-rule-extensions--non-overreach) for any explicit override to progressive alignment thresholds before applying the default sizing table.
+   - Apply the progressive sizing table in [Pre-Code Basis Practice §1](../references/basis-practice.md#1-progressive-sizing-when-to-prepare-which-dimension) (as adjusted by any explicit repository override):
      - If the task is a small, unambiguous fix or local refactor with no new product rules or architectural shifts, **skip creating alignment docs** and confirm scope directly from the existing task/issue.
      - Otherwise pick only the active dimension(s) needed — **Functional Specification**, **Tech Plan**, and/or **UI/UX Anchor** — combining them into one concise doc for medium changes or splitting them cleanly for complex changes.
    - Place any newly written alignment materials per [Review Runtime §5](../harness/review-runtime.md#5-untracked-alignment-workspace--retention-boundary) (e.g., `.ofidd/prep/` if the repo uses it, another ignored local folder, or an external workspace, unless the adopting repository explicitly tracks specs by policy).

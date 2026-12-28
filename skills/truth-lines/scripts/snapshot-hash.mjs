@@ -16,6 +16,30 @@ const SAFE_GIT_CONFIG = [
   'color.ui=false',
 ];
 
+const GIT_ENV_VARS_TO_CLEAR = [
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_COMMON_DIR',
+  'GIT_INDEX_FILE',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_NAMESPACE',
+  'GIT_SUPER_PREFIX',
+  'GIT_PREFIX',
+  'GIT_LITERAL_PATHSPECS',
+  'GIT_GLOB_PATHSPECS',
+  'GIT_NOGLOB_PATHSPECS',
+  'GIT_ICASE_PATHSPECS',
+  'GIT_CONFIG_PARAMETERS',
+  'GIT_CONFIG_COUNT',
+];
+
+function buildSanitizedGitEnv() {
+  const env = { ...process.env, GIT_OPTIONAL_LOCKS: '0' };
+  for (const key of GIT_ENV_VARS_TO_CLEAR) delete env[key];
+  return env;
+}
+
 function isMainScript(metaUrl) {
   if (!process.argv[1]) return false;
   try {
@@ -31,7 +55,7 @@ function git(repo, args, { encoding = 'utf8', allowFailure = false } = {}) {
       encoding: encoding === null ? undefined : encoding,
       maxBuffer: MAX_BUFFER,
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
+      env: buildSanitizedGitEnv(),
     });
   } catch (err) {
     if (err && err.code === 'ENOBUFS') {
@@ -51,7 +75,7 @@ function gitExecRaw(repo, args) {
       encoding: 'utf8',
       maxBuffer: MAX_BUFFER,
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
+      env: buildSanitizedGitEnv(),
     });
     return { ok: true, status: 0, stdout, stderr: '' };
   } catch (err) {
@@ -141,6 +165,50 @@ function resolveCurrentHead(realRepo) {
   throw new Error(`Unable to resolve HEAD commit: ${headRes.stderr.trim() || 'git rev-parse failed'}`);
 }
 
+function splitByte(buf, byteVal) {
+  const parts = [];
+  let start = 0;
+  for (let i = 0; i < buf.length; i += 1) {
+    if (buf[i] === byteVal) {
+      parts.push(buf.subarray(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(buf.subarray(start));
+  return parts;
+}
+
+function inspectPathWithNoSymlinkAncestors(rootBuf, relBuf) {
+  const segments = splitByte(relBuf, 0x2f); // Git always emits '/' separators in ls-files/status
+  if (segments.length <= 1) return { status: 'ok' };
+  const sepBuf = Buffer.from('/', 'utf8');
+  let prefixRelBuf = null;
+  for (let i = 0; i < segments.length - 1; i += 1) {
+    prefixRelBuf = prefixRelBuf ? Buffer.concat([prefixRelBuf, sepBuf, segments[i]]) : segments[i];
+    const ancestorFullBuf = Buffer.concat([rootBuf, prefixRelBuf]);
+    let st;
+    try {
+      st = fs.lstatSync(ancestorFullBuf);
+    } catch (err) {
+      if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) {
+        return { status: 'missing' };
+      }
+      throw err;
+    }
+    if (st.isSymbolicLink()) {
+      return {
+        status: 'displaced_symlink',
+        ancestorRelBuf: prefixRelBuf,
+        linkTarget: fs.readlinkSync(ancestorFullBuf, 'buffer'),
+      };
+    }
+    if (!st.isDirectory()) {
+      return { status: 'missing' };
+    }
+  }
+  return { status: 'ok' };
+}
+
 function hashFileEntry(
   hasher,
   recordTag,
@@ -148,6 +216,29 @@ function hashFileEntry(
   relBuf,
   { allowMissing = false, allowDirectory = false } = {}
 ) {
+  const ancestorCheck = inspectPathWithNoSymlinkAncestors(rootBuf, relBuf);
+  if (ancestorCheck.status === 'displaced_symlink') {
+    if (!allowMissing) {
+      throw new Error(
+        `Cannot safely snapshot untracked path through symlinked ancestor: ${relBuf.toString('utf8')}`
+      );
+    }
+    updateField(hasher, `${recordTag}_PATH`, relBuf);
+    updateField(hasher, `${recordTag}_TYPE`, 'DISPLACED_SYMLINK');
+    updateField(hasher, `${recordTag}_ANCESTOR`, ancestorCheck.ancestorRelBuf);
+    updateField(hasher, `${recordTag}_ANCESTOR_LINK`, ancestorCheck.linkTarget);
+    return { displaced: true };
+  }
+  if (ancestorCheck.status === 'missing') {
+    if (!allowMissing) {
+      throw new Error(
+        `Cannot safely snapshot untracked path with missing or non-directory ancestor: ${relBuf.toString('utf8')}`
+      );
+    }
+    updateField(hasher, `${recordTag}_PATH`, relBuf);
+    updateField(hasher, `${recordTag}_TYPE`, 'MISSING');
+    return { displaced: true };
+  }
   const fullBuf = Buffer.concat([rootBuf, relBuf]);
   let st;
   try {
@@ -156,7 +247,7 @@ function hashFileEntry(
     if (allowMissing && err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) {
       updateField(hasher, `${recordTag}_PATH`, relBuf);
       updateField(hasher, `${recordTag}_TYPE`, 'MISSING');
-      return;
+      return { displaced: true };
     }
     throw err;
   }
@@ -176,6 +267,7 @@ function hashFileEntry(
   } else {
     throw new Error(`Unsupported file type (must be regular file or symlink): ${relBuf.toString('utf8')}`);
   }
+  return { displaced: false };
 }
 
 function readIndexEntries(realRepo) {
@@ -222,12 +314,14 @@ function hashScopedWorktree(hasher, prefix, realRepo, visited, currentHead = nul
   updateField(hasher, `${prefix}INDEX`, stageRaw);
 
   const realRepoRootBuf = Buffer.from(realRepo + path.sep, 'utf8');
+  let dirty = statusBuf.length > 0 || stagedDiffBuf.length > 0;
   updateField(hasher, `${prefix}TRACKED_COUNT`, String(trackedPaths.length));
   for (const relBuf of trackedPaths) {
-    hashFileEntry(hasher, `${prefix}TRACKED`, realRepoRootBuf, relBuf, {
+    const entryRes = hashFileEntry(hasher, `${prefix}TRACKED`, realRepoRootBuf, relBuf, {
       allowMissing: true,
       allowDirectory: true,
     });
+    if (entryRes.displaced) dirty = true;
   }
 
   updateField(hasher, `${prefix}UNTRACKED_COUNT`, String(untrackedParts.length));
@@ -240,9 +334,21 @@ function hashScopedWorktree(hasher, prefix, realRepo, visited, currentHead = nul
 
   updateField(hasher, `${prefix}SUBMODULES`, String(gitlinks.length));
   let submoduleCount = gitlinks.length;
-  let dirty = statusBuf.length > 0 || stagedDiffBuf.length > 0;
   for (const { relBuf: subRelBuf, expectedSha } of gitlinks) {
     updateField(hasher, `${prefix}SUB_PATH`, subRelBuf);
+    const subAncestorCheck = inspectPathWithNoSymlinkAncestors(realRepoRootBuf, subRelBuf);
+    if (subAncestorCheck.status === 'displaced_symlink') {
+      updateField(hasher, `${prefix}SUB_STATE`, 'DISPLACED_SYMLINK');
+      updateField(hasher, `${prefix}SUB_ANCESTOR`, subAncestorCheck.ancestorRelBuf);
+      updateField(hasher, `${prefix}SUB_ANCESTOR_LINK`, subAncestorCheck.linkTarget);
+      dirty = true;
+      continue;
+    }
+    if (subAncestorCheck.status === 'missing') {
+      updateField(hasher, `${prefix}SUB_STATE`, 'MISSING');
+      dirty = true;
+      continue;
+    }
     const subFullBuf = Buffer.concat([realRepoRootBuf, subRelBuf]);
     let subStat;
     try {
@@ -325,6 +431,9 @@ export function computeSnapshotHash({ repo = '.', base = null } = {}) {
   }
 
   const topLevel = fs.realpathSync(git(realRepo, ['rev-parse', '--show-toplevel']).trim());
+  if (realRepo !== topLevel && !realRepo.startsWith(topLevel + path.sep)) {
+    throw new Error(`Discovered Git top-level (${topLevel}) does not contain repository path: ${realRepo}`);
+  }
   const scopePrefix = path.relative(topLevel, realRepo).replace(/\\/g, '/');
 
   const currentHead = resolveCurrentHead(realRepo);
@@ -387,7 +496,8 @@ function parseArgs(argv) {
       else opts.verifyHash = val;
     } else if (arg === '--help' || arg === '-h') {
       process.stdout.write(
-        'Usage: node snapshot-hash.mjs [--repo <dir>] [--base <commit>] [--verify-hash <16-hex>]\n'
+        'Usage: node snapshot-hash.mjs [--repo <dir>] [--base <commit>] [--verify-hash <16-hex>]\n' +
+          'Note: --base defaults to HEAD (working-tree-only review); pass --base <commit> explicitly for committed branch/PR reviews.\n'
       );
       process.exit(0);
     } else {

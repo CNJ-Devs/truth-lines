@@ -14,14 +14,47 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..
 const SNAPSHOT_CLI = path.join(REPO_ROOT, 'skills/truth-lines/scripts/snapshot-hash.mjs');
 const HYGIENE_CLI = path.join(REPO_ROOT, 'scripts/verify-hygiene.mjs');
 
+const GIT_ENV_VARS_TO_CLEAR = [
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_COMMON_DIR',
+  'GIT_INDEX_FILE',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_NAMESPACE',
+  'GIT_SUPER_PREFIX',
+  'GIT_PREFIX',
+  'GIT_LITERAL_PATHSPECS',
+  'GIT_GLOB_PATHSPECS',
+  'GIT_NOGLOB_PATHSPECS',
+  'GIT_ICASE_PATHSPECS',
+  'GIT_CONFIG_PARAMETERS',
+  'GIT_CONFIG_COUNT',
+];
+
+function sanitizedGitEnv(extra = {}) {
+  const env = {
+    ...process.env,
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_CONFIG_SYSTEM: '/dev/null',
+    GIT_CONFIG_NOSYSTEM: '1',
+  };
+  for (const key of GIT_ENV_VARS_TO_CLEAR) delete env[key];
+  return { ...env, ...extra };
+}
+
+function runGit(dir, args, opts = {}) {
+  return execFileSync('git', args, { cwd: dir, env: sanitizedGitEnv(), ...opts });
+}
+
 function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
 function initGitRepo(dir) {
-  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: dir });
-  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
-  execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: dir });
+  runGit(dir, ['init', '-q', '-b', 'main']);
+  runGit(dir, ['config', 'user.email', 'test@example.com']);
+  runGit(dir, ['config', 'user.name', 'Test User']);
 }
 
 function copyMinimalRepoForHygiene(dst) {
@@ -101,9 +134,9 @@ describe('snapshot-hash.mjs', () => {
       fs.mkdirSync(path.join(dir, 'nested'), { recursive: true });
       fs.writeFileSync(path.join(dir, 'app.js'), 'export const x = 1;\n', 'utf8');
       fs.writeFileSync(path.join(dir, 'nested/item.txt'), 'inside\n', 'utf8');
-      execFileSync('git', ['add', '.'], { cwd: dir });
-      execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: dir });
-      const baseSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+      runGit(dir, ['add', '.']);
+      runGit(dir, ['commit', '-q', '-m', 'init']);
+      const baseSha = runGit(dir, ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
 
       const clean1 = computeSnapshotHash({ repo: dir });
       const clean2 = computeSnapshotHash({ repo: dir });
@@ -113,7 +146,7 @@ describe('snapshot-hash.mjs', () => {
       assert.equal(clean1.base_commit, baseSha);
 
       // Raw CRLF byte change must invalidate snapshot even when core.autocrlf=input leaves git status clean
-      execFileSync('git', ['config', 'core.autocrlf', 'input'], { cwd: dir });
+      runGit(dir, ['config', 'core.autocrlf', 'input']);
       fs.writeFileSync(path.join(dir, 'app.js'), 'export const x = 1;\r\n', 'utf8');
       const crlfHash = computeSnapshotHash({ repo: dir });
       assert.notEqual(crlfHash.snapshot_hash, clean1.snapshot_hash);
@@ -121,7 +154,7 @@ describe('snapshot-hash.mjs', () => {
       assert.equal(computeSnapshotHash({ repo: dir }).snapshot_hash, clean1.snapshot_hash);
 
       // Presentation-only diff.context change must NOT invalidate snapshot hash
-      execFileSync('git', ['config', 'diff.context', '0'], { cwd: dir });
+      runGit(dir, ['config', 'diff.context', '0']);
       assert.equal(computeSnapshotHash({ repo: dir, base: baseSha }).snapshot_hash, clean1.snapshot_hash);
 
       // Replacing a tracked directory with a regular file (ENOTDIR on deleted descendant) must hash cleanly
@@ -130,7 +163,36 @@ describe('snapshot-hash.mjs', () => {
       const dirToFile = computeSnapshotHash({ repo: dir });
       assert.notEqual(dirToFile.snapshot_hash, clean1.snapshot_hash);
       fs.unlinkSync(path.join(dir, 'nested'));
-      execFileSync('git', ['checkout', '--', 'nested'], { cwd: dir });
+      runGit(dir, ['checkout', '--', 'nested']);
+
+      // Replacing a tracked directory with a symlink must NOT traverse into the symlink target
+      if (process.platform !== 'win32') {
+        const extTargetA = makeTempDir('tl-ext-a-');
+        const extTargetB = makeTempDir('tl-ext-b-');
+        try {
+          fs.writeFileSync(path.join(extTargetA, 'item.txt'), 'external-v1\n', 'utf8');
+          fs.writeFileSync(path.join(extTargetB, 'item.txt'), 'external-v1\n', 'utf8');
+          fs.rmSync(path.join(dir, 'nested'), { recursive: true, force: true });
+          fs.symlinkSync(extTargetA, path.join(dir, 'nested'));
+          const symDirA1 = computeSnapshotHash({ repo: dir });
+          assert.notEqual(symDirA1.snapshot_hash, clean1.snapshot_hash);
+          assert.equal(symDirA1.dirty, true);
+          // Mutating the external file behind the symlink must NOT alter the repository snapshot
+          fs.writeFileSync(path.join(extTargetA, 'item.txt'), 'external-v2-mutated\n', 'utf8');
+          const symDirA2 = computeSnapshotHash({ repo: dir });
+          assert.equal(symDirA2.snapshot_hash, symDirA1.snapshot_hash);
+          // Retargeting the symlink itself MUST alter the repository snapshot
+          fs.unlinkSync(path.join(dir, 'nested'));
+          fs.symlinkSync(extTargetB, path.join(dir, 'nested'));
+          const symDirB = computeSnapshotHash({ repo: dir });
+          assert.notEqual(symDirB.snapshot_hash, symDirA1.snapshot_hash);
+        } finally {
+          fs.rmSync(path.join(dir, 'nested'), { recursive: true, force: true });
+          runGit(dir, ['checkout', '--', 'nested']);
+          fs.rmSync(extTargetA, { recursive: true, force: true });
+          fs.rmSync(extTargetB, { recursive: true, force: true });
+        }
+      }
 
       // Unstaged edit -> staged edit -> commit against fixed --base all produce distinct hashes
       fs.writeFileSync(path.join(dir, 'app.js'), 'export const x = 2;\n', 'utf8');
@@ -138,12 +200,12 @@ describe('snapshot-hash.mjs', () => {
       assert.notEqual(unstaged.snapshot_hash, clean1.snapshot_hash);
       assert.equal(unstaged.dirty, true);
 
-      execFileSync('git', ['add', 'app.js'], { cwd: dir });
+      runGit(dir, ['add', 'app.js']);
       const staged = computeSnapshotHash({ repo: dir });
       assert.notEqual(staged.snapshot_hash, unstaged.snapshot_hash);
 
       const stagedAgainstBase = computeSnapshotHash({ repo: dir, base: baseSha });
-      execFileSync('git', ['commit', '-q', '-m', 'update'], { cwd: dir });
+      runGit(dir, ['commit', '-q', '-m', 'update']);
       const committedAgainstBase = computeSnapshotHash({ repo: dir, base: baseSha });
       assert.notEqual(committedAgainstBase.snapshot_hash, stagedAgainstBase.snapshot_hash);
       assert.equal(committedAgainstBase.base_commit, baseSha);
@@ -159,13 +221,50 @@ describe('snapshot-hash.mjs', () => {
     try {
       initGitRepo(dir);
       fs.writeFileSync(path.join(dir, 'a.txt'), 'hello\n', 'utf8');
-      execFileSync('git', ['add', 'a.txt'], { cwd: dir });
-      execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: dir });
+      runGit(dir, ['add', 'a.txt']);
+      runGit(dir, ['commit', '-q', '-m', 'init']);
 
-      const first = spawnSync(process.execPath, [SNAPSHOT_CLI, '--repo', dir], { encoding: 'utf8' });
+      const first = spawnSync(process.execPath, [SNAPSHOT_CLI, '--repo', dir], {
+        encoding: 'utf8',
+        env: sanitizedGitEnv(),
+      });
       assert.equal(first.status, 0);
       const parsed = JSON.parse(first.stdout);
       assert.match(parsed.snapshot_hash, /^[0-9a-f]{16}$/);
+
+      // Polluted GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE / GIT_LITERAL_PATHSPECS pointing to an unrelated repo
+      // must NOT hijack snapshot-hash.mjs and must leave the unrelated repo untouched.
+      const otherRepo = makeTempDir('tl-other-repo-');
+      try {
+        initGitRepo(otherRepo);
+        fs.writeFileSync(path.join(otherRepo, 'other.txt'), 'other\n', 'utf8');
+        runGit(otherRepo, ['add', 'other.txt']);
+        runGit(otherRepo, ['commit', '-q', '-m', 'other init']);
+        const otherHeadBefore = runGit(otherRepo, ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+        const otherIndexBefore = fs.readFileSync(path.join(otherRepo, '.git/index'));
+        const otherConfigBefore = fs.readFileSync(path.join(otherRepo, '.git/config'), 'utf8');
+
+        const polluted = spawnSync(process.execPath, [SNAPSHOT_CLI, '--repo', dir], {
+          encoding: 'utf8',
+          env: sanitizedGitEnv({
+            GIT_DIR: path.join(otherRepo, '.git'),
+            GIT_WORK_TREE: otherRepo,
+            GIT_INDEX_FILE: path.join(otherRepo, '.git/index'),
+            GIT_LITERAL_PATHSPECS: '1',
+          }),
+        });
+        assert.equal(polluted.status, 0, polluted.stderr);
+        const pollutedJson = JSON.parse(polluted.stdout);
+        assert.equal(pollutedJson.head_commit, parsed.head_commit);
+        assert.equal(pollutedJson.snapshot_hash, parsed.snapshot_hash);
+        assert.equal(pollutedJson.untracked_count, 0);
+        assert.notEqual(pollutedJson.head_commit, otherHeadBefore);
+        assert.equal(runGit(otherRepo, ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(), otherHeadBefore);
+        assert.equal(Buffer.compare(fs.readFileSync(path.join(otherRepo, '.git/index')), otherIndexBefore), 0);
+        assert.equal(fs.readFileSync(path.join(otherRepo, '.git/config'), 'utf8'), otherConfigBefore);
+      } finally {
+        fs.rmSync(otherRepo, { recursive: true, force: true });
+      }
 
       if (process.platform !== 'win32') {
         const cliLink = path.join(linkDir, 'snapshot-link.mjs');
@@ -173,7 +272,7 @@ describe('snapshot-hash.mjs', () => {
         const viaLink = spawnSync(
           process.execPath,
           [cliLink, '--repo', dir, '--verify-hash', parsed.snapshot_hash],
-          { encoding: 'utf8' }
+          { encoding: 'utf8', env: sanitizedGitEnv() }
         );
         assert.equal(viaLink.status, 0);
         assert.equal(JSON.parse(viaLink.stdout).matched, true);
@@ -183,7 +282,7 @@ describe('snapshot-hash.mjs', () => {
       const changed = spawnSync(
         process.execPath,
         [SNAPSHOT_CLI, '--repo', dir, '--verify-hash', parsed.snapshot_hash],
-        { encoding: 'utf8' }
+        { encoding: 'utf8', env: sanitizedGitEnv() }
       );
       assert.equal(changed.status, 2);
       const changedJson = JSON.parse(changed.stdout);
@@ -197,13 +296,19 @@ describe('snapshot-hash.mjs', () => {
         ['--repo', dir, '--base', 'nonexistent-ref-xyz'],
         ['--unknown-flag'],
       ]) {
-        const res = spawnSync(process.execPath, [SNAPSHOT_CLI, ...badArgs], { encoding: 'utf8' });
+        const res = spawnSync(process.execPath, [SNAPSHOT_CLI, ...badArgs], {
+          encoding: 'utf8',
+          env: sanitizedGitEnv(),
+        });
         assert.equal(res.status, 1, `Expected exit 1 for args: ${badArgs.join(' ')}`);
       }
 
       const nonGit = makeTempDir('tl-nongit-');
       try {
-        const ng = spawnSync(process.execPath, [SNAPSHOT_CLI, '--repo', nonGit], { encoding: 'utf8' });
+        const ng = spawnSync(process.execPath, [SNAPSHOT_CLI, '--repo', nonGit], {
+          encoding: 'utf8',
+          env: sanitizedGitEnv(),
+        });
         assert.equal(ng.status, 1);
       } finally {
         fs.rmSync(nonGit, { recursive: true, force: true });
@@ -221,8 +326,8 @@ describe('snapshot-hash.mjs', () => {
       fs.mkdirSync(path.join(dir, 'pkg'), { recursive: true });
       fs.writeFileSync(path.join(dir, 'root.txt'), 'root-v1\n', 'utf8');
       fs.writeFileSync(path.join(dir, 'pkg/mod.txt'), 'mod-v1\n', 'utf8');
-      execFileSync('git', ['add', '.'], { cwd: dir });
-      execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: dir });
+      runGit(dir, ['add', '.']);
+      runGit(dir, ['commit', '-q', '-m', 'init']);
 
       // 1. Subdirectory scope_prefix distinguishes subdir from root and ignores edits outside subdir
       const rootClean = computeSnapshotHash({ repo: dir });
@@ -237,7 +342,7 @@ describe('snapshot-hash.mjs', () => {
       fs.writeFileSync(path.join(dir, 'root.txt'), 'root-v1\n', 'utf8');
 
       // 2. diff.external config never interferes with snapshot hashing
-      execFileSync('git', ['config', 'diff.external', '/nonexistent/ext-diff-tool'], { cwd: dir });
+      runGit(dir, ['config', 'diff.external', '/nonexistent/ext-diff-tool']);
       fs.writeFileSync(path.join(dir, 'pkg/mod.txt'), 'mod-v2\n', 'utf8');
       assert.notEqual(computeSnapshotHash({ repo: path.join(dir, 'pkg') }).snapshot_hash, pkgClean.snapshot_hash);
       fs.writeFileSync(path.join(dir, 'pkg/mod.txt'), 'mod-v1\n', 'utf8');
@@ -281,20 +386,18 @@ describe('snapshot-hash.mjs', () => {
     try {
       initGitRepo(subSrc);
       fs.writeFileSync(path.join(subSrc, 'lib.txt'), 'v1\n', 'utf8');
-      execFileSync('git', ['add', 'lib.txt'], { cwd: subSrc });
-      execFileSync('git', ['commit', '-q', '-m', 'sub init'], { cwd: subSrc });
+      runGit(subSrc, ['add', 'lib.txt']);
+      runGit(subSrc, ['commit', '-q', '-m', 'sub init']);
 
       initGitRepo(parent);
-      execFileSync('git', ['-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', subSrc, 'vendor/sub'], {
-        cwd: parent,
-      });
-      execFileSync('git', ['commit', '-q', '-m', 'add submodule'], { cwd: parent });
+      runGit(parent, ['-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', subSrc, 'vendor/sub']);
+      runGit(parent, ['commit', '-q', '-m', 'add submodule']);
 
       const clean = computeSnapshotHash({ repo: parent });
       assert.equal(clean.submodule_count, 1);
 
       // Tracked raw CRLF edit inside submodule with core.autocrlf=input invalidates hash
-      execFileSync('git', ['config', 'core.autocrlf', 'input'], { cwd: path.join(parent, 'vendor/sub') });
+      runGit(path.join(parent, 'vendor/sub'), ['config', 'core.autocrlf', 'input']);
       fs.writeFileSync(path.join(parent, 'vendor/sub/lib.txt'), 'v1\r\n', 'utf8');
       assert.notEqual(computeSnapshotHash({ repo: parent }).snapshot_hash, clean.snapshot_hash);
       fs.writeFileSync(path.join(parent, 'vendor/sub/lib.txt'), 'v1\n', 'utf8');
@@ -314,19 +417,19 @@ describe('snapshot-hash.mjs', () => {
 
       // Staged gitlink update (submodule HEAD matches new index SHA) must still report dirty=true and new hash
       const subDir = path.join(parent, 'vendor/sub');
-      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: subDir });
-      execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: subDir });
+      runGit(subDir, ['config', 'user.email', 'test@example.com']);
+      runGit(subDir, ['config', 'user.name', 'Test User']);
       fs.writeFileSync(path.join(subDir, 'lib.txt'), 'v3\n', 'utf8');
-      execFileSync('git', ['add', 'lib.txt'], { cwd: subDir });
-      execFileSync('git', ['commit', '-q', '-m', 'sub v3'], { cwd: subDir });
-      execFileSync('git', ['add', 'vendor/sub'], { cwd: parent });
+      runGit(subDir, ['add', 'lib.txt']);
+      runGit(subDir, ['commit', '-q', '-m', 'sub v3']);
+      runGit(parent, ['add', 'vendor/sub']);
       const stagedGitlink = computeSnapshotHash({ repo: parent });
       assert.equal(stagedGitlink.dirty, true);
       assert.notEqual(stagedGitlink.snapshot_hash, clean.snapshot_hash);
-      execFileSync('git', ['reset', '--hard', '-q', 'HEAD'], { cwd: parent });
-      execFileSync('git', ['checkout', '-q', 'HEAD~1'], { cwd: subDir });
+      runGit(parent, ['reset', '--hard', '-q', 'HEAD']);
+      runGit(subDir, ['checkout', '-q', 'HEAD~1']);
 
-      // Replacing a tracked submodule with a dangling symlink must distinguish distinct link targets
+      // Replacing a tracked submodule or its parent directory with a symlink must never traverse into symlink target
       if (process.platform !== 'win32') {
         fs.rmSync(subDir, { recursive: true, force: true });
         fs.symlinkSync('dangling-target-a', subDir);
@@ -336,6 +439,22 @@ describe('snapshot-hash.mjs', () => {
         fs.symlinkSync('dangling-target-b', subDir);
         const symB = computeSnapshotHash({ repo: parent });
         assert.notEqual(symB.snapshot_hash, symA.snapshot_hash);
+
+        // Replace parent directory `vendor` with symlink to an external directory containing a fake `sub`
+        const extVendor = makeTempDir('tl-ext-vendor-');
+        try {
+          fs.mkdirSync(path.join(extVendor, 'sub'), { recursive: true });
+          fs.writeFileSync(path.join(extVendor, 'sub/fake.txt'), 'ext-v1\n', 'utf8');
+          fs.rmSync(path.join(parent, 'vendor'), { recursive: true, force: true });
+          fs.symlinkSync(extVendor, path.join(parent, 'vendor'));
+          const symVendor1 = computeSnapshotHash({ repo: parent });
+          assert.equal(symVendor1.dirty, true);
+          assert.notEqual(symVendor1.snapshot_hash, clean.snapshot_hash);
+          fs.writeFileSync(path.join(extVendor, 'sub/fake.txt'), 'ext-v2\n', 'utf8');
+          assert.equal(computeSnapshotHash({ repo: parent }).snapshot_hash, symVendor1.snapshot_hash);
+        } finally {
+          fs.rmSync(extVendor, { recursive: true, force: true });
+        }
       }
     } finally {
       fs.rmSync(subSrc, { recursive: true, force: true });
@@ -358,7 +477,7 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
       try {
         const cliLink = path.join(linkDir, 'hygiene-link.mjs');
         fs.symlinkSync(HYGIENE_CLI, cliLink);
-        const run = spawnSync(process.execPath, [cliLink, REPO_ROOT], { encoding: 'utf8' });
+        const run = spawnSync(process.execPath, [cliLink, REPO_ROOT], { encoding: 'utf8', env: sanitizedGitEnv() });
         assert.equal(run.status, 0, run.stderr);
         assert.match(run.stdout, /^Hygiene OK:/);
       } finally {
@@ -374,12 +493,19 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
       const baseRes = verifyRepo(dir);
       assert.equal(baseRes.ok, true, `Baseline temp copy failed: ${baseRes.errors.join('; ')}`);
 
-      // 1. Privacy leaks & case-sensitive false-positive guards
+      // 1. Privacy leaks (raw + decoded Markdown entities + Unicode Linux home) & case-sensitive false-positive guards
       const refFile = path.join(dir, 'skills/truth-lines/references/basis-practice.md');
       const origRef = fs.readFileSync(refFile, 'utf8');
       fs.writeFileSync(refFile, `${origRef}\nRoute \`/users/123\` avoids head-of-line blocking.\n`, 'utf8');
       assert.equal(verifyRepo(dir).ok, true);
-      for (const homePath of ['/Users/alice/dev', '/Users/李/dev', '/home/alice/dev', 'C:\\users\\alice\\dev']) {
+      for (const homePath of [
+        '/Users/alice/dev',
+        '/Users/李/dev',
+        '/home/alice/dev',
+        '/home/李/dev',
+        'C:\\users\\alice\\dev',
+        '&#47;Users&#47;alice&#47;dev',
+      ]) {
         fs.writeFileSync(refFile, `${origRef}\nPath leak: ${homePath}\n`, 'utf8');
         assert.ok(verifyRepo(dir).errors.some(e => e.includes('local user path leak')), `Expected home path leak for ${homePath}`);
       }
@@ -539,7 +665,10 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
             'utf8'
           );
         }
-        const cliRes = spawnSync(process.execPath, ['--stack-size=256', HYGIENE_CLI, dir], { encoding: 'utf8' });
+        const cliRes = spawnSync(process.execPath, ['--stack-size=256', HYGIENE_CLI, dir], {
+          encoding: 'utf8',
+          env: sanitizedGitEnv(),
+        });
         assert.equal(cliRes.status, 0, `Expected iterative DFS to pass under --stack-size=256: ${cliRes.stderr}`);
         for (let k = 1; k < N; k += 1) {
           fs.appendFileSync(chainFiles[k], `\nBack [root](chain-0000.md).\n`, 'utf8');
@@ -585,7 +714,14 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
           ["import { getBuiltinModule as builtin } from 'node:process';\nexport const y = builtin('module');\n", 'dynamic module loader API (getBuiltinModule)'],
           ["const g = process['getBuiltin' + 'Module'];\nconsole.log(g('module'));\n", 'dynamic module loader API (getBuiltinModule)'],
           ["const g = process[`${'getBuiltin'}Module`];\nconsole.log(g('module'));\n", 'dynamic module loader API (getBuiltinModule)'],
-          ["await import('./' + '../../../scripts/verify-hygiene.mjs');\n", 'dynamic or computed import()'],
+          ["const k = 'getBuiltinModule';\nconst g = process[k];\nconsole.log(g('module'));\n", 'dynamic module loader API (getBuiltinModule)'],
+          ["const a = 'getBuiltin';\nconst b = a + 'Module';\nconst g = process[b];\nconsole.log(g('module'));\n", 'dynamic module loader API (getBuiltinModule)'],
+          ["function load(k) { return process[k]; }\nexport default load;\n", 'dynamic computed property lookup on process'],
+          ["import 'node:no_such_module';\n", 'unknown or unsupported Node built-in import'],
+          ["import './not-here.mjs';\n", 'relative import target does not exist or is not a regular file'],
+          ["const p = 'C:\\\\Users\\\\alice\\\\dev';\nconsole.log(p);\n", 'local user path leak'],
+          ["await import(dynamicPath);\n", 'dynamic or computed import()'],
+          ["await import('./' + '../../../scripts/verify-hygiene.mjs');\n", 'relative import escapes'],
           ["const r = require(dynamicPath);\nconsole.log(r);\n", 'dynamic or computed require()'],
           ["import x from '../../../scripts/verify-hygiene.mjs';\nconsole.log(x);\n", 'relative import escapes'],
           ["await import('./%2E%2E/%2E%2E/%2E%2E/scripts/verify-hygiene.mjs');\n", 'relative import escapes'],
@@ -620,54 +756,77 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
         fs.unlinkSync(symNm);
       }
 
-      // 10. SKILL.md YAML 1.2 frontmatter validation (aliases, tags, NUL, decoded privacy) + skill containment
+      // 10. SKILL.md YAML 1.2 frontmatter validation (aliases, tags, NUL, quoted controls, decoded privacy) + AST mode routing + containment
       const skillFile = path.join(dir, 'skills/truth-lines/SKILL.md');
       const origSkill = fs.readFileSync(skillFile, 'utf8');
+      const normSkill = origSkill.replace(/\r\n?/g, '\n');
       const aliasBombFm =
         'a: &a [x,x,x,x,x,x,x,x,x,x]\nb: &b [*a,*a,*a,*a,*a,*a,*a,*a,*a,*a]\nc: &c [*b,*b,*b,*b,*b,*b,*b,*b,*b,*b]\nname: truth-lines\ndescription: Valid long enough description text here';
       for (const badSkill of [
-        origSkill.replace(/^description:[\s\S]*?(?=\n---)/m, 'description: ""\ndescription: Valid description text that is long enough'),
-        origSkill.replace(/^name: truth-lines$/m, '&n name: wrong\n*n : truth-lines'),
-        origSkill.replace(/^name: truth-lines$/m, 'name: truth-lines\n  staging'),
-        origSkill.replace(/^name: truth-lines$/m, 'name: truth-lines\u00a0#staging'),
-        origSkill.replace(/^name: truth-lines$/m, 'name: "truth-\\U00110000lines"'),
-        origSkill.replace(/^description:[\s\S]*?(?=\n---)/m, 'description:release-notes-v1: some extra notes'),
-        origSkill.replace(/^description:[\s\S]*?(?=\n---)/m, 'description: >- # comment only, not a real description'),
-        origSkill.replace(/^description:[\s\S]*?(?=\n---)/m, 'description: >-\u00a0# malformed block header comment'),
-        origSkill.replace(/^description:[\s\S]*?(?=\n---)/m, 'description: |3-\n  Only two spaces of indentation here.'),
-        origSkill.replace(/^description:[\s\S]*?(?=\n---)/m, `description: ${'\u0085'.repeat(20)}`),
-        origSkill.replace(/^description:[\s\S]*?(?=\n---)/m, 'description: "Sufficiently long quoted description with \\uD800 surrogate"'),
-        origSkill.replace(/^description:[\s\S]*?(?=\n---)/m, 'description: Valid description containing \u0000 nul byte'),
-        origSkill.replace(/^description:[\s\S]*?(?=\n---)/m, 'description: Valid description containing \u0081 c1 control'),
-        origSkill.replace(/^description:[\s\S]*?(?=\n---)/m, 'description: *missing'),
-        origSkill.replace(/^name: truth-lines[\s\S]*?(?=\n---)/m, aliasBombFm),
-        origSkill.replace(/^description:[\s\S]*?(?=\n---)/m, 'description: !custom Valid description text that is long enough'),
-        origSkill.replace(/^description:[\s\S]*?(?=\n---)/m, 'description: "Review code from C:\\\\Users\\\\alice\\\\Documents safely"'),
-        origSkill.replace(/^name: truth-lines[\s\S]*?(?=\n---)/m, ''),
-        origSkill.replace(/^name: truth-lines[\s\S]*?(?=\n---)/m, '# comment only'),
-        origSkill.replace(/^name: truth-lines[\s\S]*?(?=\n---)/m, 'null'),
-        origSkill.replace(/^name: truth-lines[\s\S]*?(?=\n---)/m, '~'),
-        `${origSkill.replace(/^---\n[\s\S]*?\n---/, '---\nname: truth-lines\ndescription: Valid long enough description text here\nextra: !!set {"C:\\\\Users\\\\alice\\\\dev": null}\n---')}`,
+        normSkill.replace(/^description:[\s\S]*?(?=\n---)/m, 'description: ""\ndescription: Valid description text that is long enough'),
+        normSkill.replace(/^name: truth-lines$/m, '&n name: wrong\n*n : truth-lines'),
+        normSkill.replace(/^name: truth-lines$/m, 'name: truth-lines\n  staging'),
+        normSkill.replace(/^name: truth-lines$/m, 'name: truth-lines\u00a0#staging'),
+        normSkill.replace(/^name: truth-lines$/m, 'name: "truth-\\U00110000lines"'),
+        normSkill.replace(/^description:[\s\S]*?(?=\n---)/m, 'description:release-notes-v1: some extra notes'),
+        normSkill.replace(/^description:[\s\S]*?(?=\n---)/m, 'description: >- # comment only, not a real description'),
+        normSkill.replace(/^description:[\s\S]*?(?=\n---)/m, 'description: >-\u00a0# malformed block header comment'),
+        normSkill.replace(/^description:[\s\S]*?(?=\n---)/m, 'description: |3-\n  Only two spaces of indentation here.'),
+        normSkill.replace(/^description:[\s\S]*?(?=\n---)/m, `description: ${'\u0085'.repeat(20)}`),
+        normSkill.replace(/^description:[\s\S]*?(?=\n---)/m, 'description: "Sufficiently long quoted description with \\uD800 surrogate"'),
+        normSkill.replace(/^description:[\s\S]*?(?=\n---)/m, 'description: Valid description containing \u0000 nul byte'),
+        normSkill.replace(/^description:[\s\S]*?(?=\n---)/m, 'description: Valid description containing \u0081 c1 control'),
+        normSkill.replace(/^description:[\s\S]*?(?=\n---)/m, 'description: Valid description containing \x7f unquoted DEL'),
+        normSkill.replace(/^description:[\s\S]*?(?=\n---)/m, 'description: *missing'),
+        normSkill.replace(/^name: truth-lines[\s\S]*?(?=\n---)/m, aliasBombFm),
+        normSkill.replace(/^description:[\s\S]*?(?=\n---)/m, 'description: !custom Valid description text that is long enough'),
+        normSkill.replace(/^description:[\s\S]*?(?=\n---)/m, 'description: "Review code from C:\\\\Users\\\\alice\\\\Documents safely"'),
+        normSkill.replace(/^name: truth-lines[\s\S]*?(?=\n---)/m, ''),
+        normSkill.replace(/^name: truth-lines[\s\S]*?(?=\n---)/m, '# comment only'),
+        normSkill.replace(/^name: truth-lines[\s\S]*?(?=\n---)/m, 'null'),
+        normSkill.replace(/^name: truth-lines[\s\S]*?(?=\n---)/m, '~'),
+        normSkill.replace(
+          /^---\n[\s\S]*?\n---/,
+          '---\nname: truth-lines\ndescription: Valid long enough description text here\nextra: !!set {"C:\\\\Users\\\\alice\\\\dev": null}\n---'
+        ),
       ]) {
+        assert.notEqual(badSkill, normSkill, 'Expected SKILL.md negative fixture mutation to modify frontmatter');
         fs.writeFileSync(skillFile, badSkill, 'utf8');
         const rSkill = verifyRepo(dir);
         assert.equal(rSkill.ok, false, 'Expected malformed or leaking SKILL.md YAML frontmatter to fail closed without throwing');
       }
-      // YAML 1.2.2 §5.1 allows literal DEL (U+007F) inside double-quoted scalars
-      fs.writeFileSync(
-        skillFile,
-        origSkill.replace(/^description:[\s\S]*?(?=\n---)/m, 'description: "Valid long enough description with \x7f DEL allowed in double quotes"'),
-        'utf8'
-      );
-      assert.equal(verifyRepo(dir).ok, true);
-      fs.writeFileSync(skillFile, `${origSkill}\nSee [root](../../README.md).\n`, 'utf8');
+      // YAML 1.2.2 §7.3.1 & §7.3.2 allow nb-json (including literal DEL U+007F and C1) inside double- and single-quoted scalars
+      for (const quotedDesc of [
+        'description: "Valid long enough description with \x7f DEL allowed in double quotes"',
+        "description: 'Valid long enough description with \x7f DEL and \u0081 C1 allowed in single quotes'",
+      ]) {
+        const mutatedOk = normSkill.replace(/^description:[\s\S]*?(?=\n---)/m, quotedDesc);
+        assert.notEqual(mutatedOk, normSkill);
+        fs.writeFileSync(skillFile, mutatedOk, 'utf8');
+        assert.equal(verifyRepo(dir).ok, true, `Expected valid quoted YAML scalar to pass: ${quotedDesc}`);
+      }
+      // SKILL.md must reject prose-only playbook mentions without links, misrouted mode rows, and external URLs
+      const noLinkSkill = normSkill.replace('[playbooks/align.md](playbooks/align.md)', '`playbooks/align.md`');
+      assert.notEqual(noLinkSkill, normSkill);
+      fs.writeFileSync(skillFile, noLinkSkill, 'utf8');
+      assert.ok(verifyRepo(dir).errors.some(e => e.includes('SKILL.md must link to playbooks/align.md')));
+
+      const swappedRouteSkill = normSkill.replace('[playbooks/align.md](playbooks/align.md)', '[playbooks/evaluate.md](playbooks/evaluate.md)');
+      assert.notEqual(swappedRouteSkill, normSkill);
+      fs.writeFileSync(skillFile, swappedRouteSkill, 'utf8');
+      assert.ok(verifyRepo(dir).errors.some(e => e.includes('mode "align" row must link exclusively to playbooks/align.md')));
+
+      fs.writeFileSync(skillFile, `${normSkill}\nSee [ext](https://example.com).\n`, 'utf8');
+      assert.ok(verifyRepo(dir).errors.some(e => e.includes('external link forbidden')));
+
+      fs.writeFileSync(skillFile, `${normSkill}\nSee [root](../../README.md).\n`, 'utf8');
       assert.ok(verifyRepo(dir).errors.some(e => e.includes('escapes self-contained')));
       fs.writeFileSync(skillFile, origSkill, 'utf8');
 
-      // 11. Manifests, plugin skills entries (regular/contained SKILL.md), duplicate JSON keys, decoded privacy, root lockfile parity, and effective .gitignore
+      // 11. Manifests, plugin skills entries (./ prefix + regular/contained SKILL.md), duplicate JSON keys, decoded privacy, root lockfile parity, and effective .gitignore
       const pluginFile = path.join(dir, '.claude-plugin/plugin.json');
       const origPlugin = fs.readFileSync(pluginFile, 'utf8');
-      for (const badSkillEntry of ['./skills/missing', 42]) {
+      for (const badSkillEntry of ['./skills/missing', 'skills/truth-lines', './skills/../skills/truth-lines', 42]) {
         const badPlugin = JSON.parse(origPlugin);
         badPlugin.skills.push(badSkillEntry);
         fs.writeFileSync(pluginFile, JSON.stringify(badPlugin, null, 2), 'utf8');
@@ -718,11 +877,30 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
       fs.writeFileSync(marketFile, 'null\n', 'utf8');
       assert.ok(verifyRepo(dir).errors.some(e => e.includes('must be a JSON object')));
       for (const badVer of ['0.1.0garbage', '01.1.0', '0.1.0-01', '0.1.0-rc..1']) {
-        fs.writeFileSync(marketFile, origMarket.replace('"0.1.0"', JSON.stringify(badVer)), 'utf8');
+        const badMarket = JSON.parse(origMarket);
+        badMarket.plugins[0].version = badVer;
+        fs.writeFileSync(marketFile, JSON.stringify(badMarket, null, 2), 'utf8');
         assert.ok(verifyRepo(dir).errors.some(e => e.includes('valid semver version')), `Expected semver failure for ${badVer}`);
       }
-      fs.writeFileSync(marketFile, origMarket.replace('"0.1.0"', '"9.9.9"'), 'utf8');
+      const mismatchMarket = JSON.parse(origMarket);
+      mismatchMarket.plugins[0].version = '9.9.9';
+      fs.writeFileSync(marketFile, JSON.stringify(mismatchMarket, null, 2), 'utf8');
       assert.ok(verifyRepo(dir).errors.some(e => e.includes('Plugin version mismatch')));
+
+      const noNameMarket = JSON.parse(origMarket);
+      delete noNameMarket.name;
+      fs.writeFileSync(marketFile, JSON.stringify(noNameMarket, null, 2), 'utf8');
+      assert.ok(verifyRepo(dir).errors.some(e => e.includes('must declare a non-empty "name"')));
+
+      const noOwnerMarket = JSON.parse(origMarket);
+      delete noOwnerMarket.owner;
+      fs.writeFileSync(marketFile, JSON.stringify(noOwnerMarket, null, 2), 'utf8');
+      assert.ok(verifyRepo(dir).errors.some(e => e.includes('must declare "owner.name"')));
+
+      const emptySourceMarket = JSON.parse(origMarket);
+      emptySourceMarket.plugins[0].source = '';
+      fs.writeFileSync(marketFile, JSON.stringify(emptySourceMarket, null, 2), 'utf8');
+      assert.ok(verifyRepo(dir).errors.some(e => e.includes('source must be a relative "./" path')));
       fs.writeFileSync(marketFile, origMarket, 'utf8');
 
       const pkgFile = path.join(dir, 'package.json');
@@ -755,6 +933,19 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
       bundledLock.packages[''].bundleDependencies = ['lodash'];
       fs.writeFileSync(lockFile, JSON.stringify(bundledLock, null, 2), 'utf8');
       assert.ok(verifyRepo(dir).errors.some(e => e.includes('must not declare runtime "bundleDependencies"')));
+      const rangeMismatchLock = JSON.parse(origLock);
+      rangeMismatchLock.packages['node_modules/yaml'].version = '1.0.0';
+      fs.writeFileSync(lockFile, JSON.stringify(rangeMismatchLock, null, 2), 'utf8');
+      assert.ok(verifyRepo(dir).errors.some(e => e.includes('does not satisfy declared range')));
+      fs.writeFileSync(
+        lockFile,
+        origLock.replace('{', '{\n  "extra": "C:\\\\Users\\\\alice\\\\dev",\n  "extra": "safe",'),
+        'utf8'
+      );
+      const rDupLock = verifyRepo(dir);
+      assert.equal(rDupLock.ok, false);
+      assert.ok(rDupLock.errors.some(e => e.includes('duplicate-key JSON')));
+      assert.ok(rDupLock.errors.some(e => e.includes('local user path leak')));
       fs.writeFileSync(lockFile, origLock, 'utf8');
 
       const giFile = path.join(dir, '.gitignore');
@@ -770,19 +961,31 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
         fs.writeFileSync(giFile, badGi, 'utf8');
         assert.ok(verifyRepo(dir).errors.some(e => e.includes(expectedErr)), `Expected ${expectedErr} for .gitignore: ${JSON.stringify(badGi)}`);
       }
-      // Root-anchored /.ofidd/ must still be caught when invoked from a subdirectory with polluted GIT_DIR / GIT_WORK_TREE
+      // Root-anchored /.ofidd/ must still be caught when invoked from a subdirectory with polluted Git env vars
       fs.writeFileSync(giFile, '/node_modules/\n/.ofidd/\n', 'utf8');
       const subRun = spawnSync(process.execPath, [HYGIENE_CLI, '..'], {
         cwd: path.join(dir, 'skills'),
         encoding: 'utf8',
-        env: { ...process.env, GIT_DIR: '/nonexistent-git-dir', GIT_WORK_TREE: path.join(dir, 'skills') },
+        env: sanitizedGitEnv({
+          GIT_DIR: '/nonexistent-git-dir',
+          GIT_WORK_TREE: path.join(dir, 'skills'),
+          GIT_LITERAL_PATHSPECS: '1',
+        }),
       });
       assert.notEqual(subRun.status, 0);
       assert.ok(subRun.stderr.includes('must not ignore tracked .ofidd/'));
+      // Machine-local .git/info/exclude must NOT mask a missing node_modules/ rule in tracked .gitignore
+      initGitRepo(dir);
+      fs.writeFileSync(path.join(dir, '.git/info/exclude'), 'node_modules/\n', 'utf8');
+      fs.writeFileSync(giFile, '# empty\n', 'utf8');
+      assert.ok(verifyRepo(dir).errors.some(e => e.includes('must effectively ignore')));
       fs.writeFileSync(giFile, origGi, 'utf8');
       const cleanEnvRun = spawnSync(process.execPath, [HYGIENE_CLI, REPO_ROOT], {
         encoding: 'utf8',
-        env: { ...process.env, GIT_WORK_TREE: path.join(REPO_ROOT, 'tests') },
+        env: sanitizedGitEnv({
+          GIT_WORK_TREE: path.join(REPO_ROOT, 'tests'),
+          GIT_LITERAL_PATHSPECS: '1',
+        }),
       });
       assert.equal(cleanEnvRun.status, 0, cleanEnvRun.stderr);
     } finally {
