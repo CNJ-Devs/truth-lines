@@ -2362,4 +2362,87 @@ describe('resolve-state.mjs (unified <state-root>, external zero-footprint, rule
     assert.equal(parsedVerified.matched, true);
     assert.equal(parsedVerified.prepInputs.files.length, 900);
   });
+
+  it('fails closed on stale/malformed .git gitfiles and corrupt .git directories without breaking genuine non-Git directories', () => {
+    const base = makePersistDir('.tl-broken-git-');
+    const tlHome = path.join(base, 'tl-home');
+    fs.mkdirSync(tlHome, { recursive: true });
+    const env = makeNonVolEnv({ TRUTH_LINES_HOME: tlHome, HOME: base, XDG_CONFIG_HOME: base });
+
+    // 1. Genuine non-Git directory remains ready in both in-repo and external modes
+    const plainDir = path.join(base, 'plain-non-git');
+    fs.mkdirSync(plainDir, { recursive: true });
+    const plainInRepo = resolveState({ repoDir: plainDir, env, homeDir: base });
+    assert.equal(plainInRepo.state, 'ready', plainInRepo.reasons.join('; '));
+    assert.equal(plainInRepo.repo.isGitRepo, false);
+    const plainExt = resolveState({ repoDir: plainDir, external: true, env, homeDir: base });
+    assert.equal(plainExt.state, 'ready', plainExt.reasons.join('; '));
+    assert.equal(plainExt.repo.isGitRepo, false);
+
+    // 2. Stale/dangling .git gitfile (moved/deleted parent worktree) + nested subdirectory fail closed in both modes
+    const staleWt = path.join(base, 'stale-wt');
+    const staleSub = path.join(staleWt, 'src/nested');
+    fs.mkdirSync(staleSub, { recursive: true });
+    fs.writeFileSync(path.join(staleWt, '.git'), `gitdir: ${path.join(base, 'deleted-main/.git/worktrees/stale-wt')}\n`, 'utf8');
+    for (const target of [staleWt, staleSub]) {
+      for (const external of [false, true]) {
+        const res = resolveState({ repoDir: target, external, env, homeDir: base });
+        assert.equal(res.state, 'broken', `Expected broken for stale gitfile (${target}, external=${external})`);
+        assert.ok(res.reasons.some(r => /git rev-parse|not a git repository/i.test(r)), res.reasons.join('; '));
+      }
+    }
+
+    // 3. Malformed .git gitfile fails closed
+    const badGitfile = path.join(base, 'malformed-gitfile');
+    fs.mkdirSync(badGitfile, { recursive: true });
+    fs.writeFileSync(path.join(badGitfile, '.git'), 'not-a-valid-gitfile\n', 'utf8');
+    const badRes = resolveState({ repoDir: badGitfile, external: true, env, homeDir: base });
+    assert.equal(badRes.state, 'broken');
+    assert.ok(badRes.reasons.some(r => /git rev-parse|gitfile/i.test(r)), badRes.reasons.join('; '));
+
+    // 4. Corrupt/empty .git/ directory (missing HEAD) + nested subdirectory fail closed in both modes
+    const emptyGitDir = path.join(base, 'empty-git-dir');
+    const emptyGitSub = path.join(emptyGitDir, 'pkg');
+    fs.mkdirSync(path.join(emptyGitDir, '.git'), { recursive: true });
+    fs.mkdirSync(emptyGitSub, { recursive: true });
+    for (const target of [emptyGitDir, emptyGitSub]) {
+      for (const external of [false, true]) {
+        const res = resolveState({ repoDir: target, external, env, homeDir: base });
+        assert.equal(res.state, 'broken', `Expected broken for empty .git/ (${target}, external=${external})`);
+        assert.ok(res.reasons.some(r => /Corrupt or unreadable Git metadata/i.test(r)), res.reasons.join('; '));
+      }
+    }
+
+    // 5. Corrupt .git/ with invalid HEAD fails closed
+    const corruptHeadDir = path.join(base, 'corrupt-head-dir');
+    fs.mkdirSync(path.join(corruptHeadDir, '.git/objects'), { recursive: true });
+    fs.mkdirSync(path.join(corruptHeadDir, '.git/refs'), { recursive: true });
+    fs.writeFileSync(path.join(corruptHeadDir, '.git/HEAD'), 'garbage\n', 'utf8');
+    const corruptHeadRes = resolveState({ repoDir: corruptHeadDir, env, homeDir: base });
+    assert.equal(corruptHeadRes.state, 'broken');
+    assert.ok(corruptHeadRes.reasons.some(r => /Corrupt or unreadable Git metadata/i.test(r)), corruptHeadRes.reasons.join('; '));
+
+    // 6. Dangling symlink .git fails closed on POSIX
+    if (process.platform !== 'win32') {
+      const symGitDir = path.join(base, 'dangling-sym-git');
+      fs.mkdirSync(symGitDir, { recursive: true });
+      fs.symlinkSync(path.join(base, 'missing-git-target'), path.join(symGitDir, '.git'));
+      const symRes = resolveState({ repoDir: symGitDir, external: true, env, homeDir: base });
+      assert.equal(symRes.state, 'broken');
+      assert.ok(symRes.reasons.some(r => /Corrupt or unreadable Git metadata/i.test(r)), symRes.reasons.join('; '));
+    }
+
+    // 7. External workspace directory placed under a broken .git directory fails closed on enclosing-repo containment check
+    const validRepo = path.join(base, 'valid-repo');
+    fs.mkdirSync(validRepo, { recursive: true });
+    initGitRepo(validRepo);
+    const brokenExtHolder = path.join(base, 'broken-ext-holder');
+    fs.mkdirSync(path.join(brokenExtHolder, '.git'), { recursive: true });
+    const extUnderBroken = path.join(brokenExtHolder, 'ext-ws');
+    fs.mkdirSync(extUnderBroken, { recursive: true });
+    const unsafeExtRes = resolveState({ repoDir: validRepo, externalDir: extUnderBroken, env, homeDir: base });
+    assert.equal(unsafeExtRes.state, 'broken');
+    assert.equal(unsafeExtRes.external.safety.safe, false);
+    assert.equal(unsafeExtRes.external.safety.reason, 'unsafe_external_dir');
+  });
 });
