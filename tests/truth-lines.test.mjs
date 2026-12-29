@@ -1565,6 +1565,14 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
             'package.json scripts.verify must invoke pinned trust-gates-run',
           ],
           [
+            `npx --yes --package=https://github.com/CNJ-Devs/trust-gates/archive/${origTgCfg.ref} -- trust-gates-run --repo .`,
+            'package.json scripts.verify must invoke pinned trust-gates-run',
+          ],
+          [
+            `npx --yes --package=https://github.com/OtherOrg/trust-gates/archive/${origTgCfg.ref}.tar.gz -- trust-gates-run --repo .`,
+            'package.json scripts.verify must invoke pinned trust-gates-run',
+          ],
+          [
             `npx --yes --package=https://github.com/CNJ-Devs/trust-gates/archive/${origTgCfg.ref}.tar.gz -- trust-gates-check --repo .`,
             'package.json scripts.verify must invoke pinned trust-gates-run',
           ],
@@ -1603,7 +1611,29 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
               wf.jobs.verify.steps[runnerStepIdx].run =
                 `npx --yes --package=github:CNJ-Devs/trust-gates#${origTgCfg.ref} -- trust-gates-run --repo .`;
             },
-            '.github/workflows/verify.yml jobs.verify must include an unconditional pinned trust-gates-run',
+            'must use immutable GitHub archive tarball URL instead of github: specifier',
+          ],
+          [
+            wf => {
+              wf.jobs.verify.steps.push({
+                name: 'Extra drifted legacy step',
+                run: 'npx --yes --package=github:CNJ-Devs/trust-gates#v0.1.0 -- trust-gates-run --repo .',
+              });
+            },
+            'must use immutable GitHub archive tarball URL instead of github: specifier',
+          ],
+          [
+            wf => {
+              wf.jobs.extra = {
+                'runs-on': 'ubuntu-latest',
+                steps: [
+                  {
+                    run: `npx --yes --package=github:CNJ-Devs/trust-gates#${origTgCfg.ref} -- trust-gates-run --repo .`,
+                  },
+                ],
+              };
+            },
+            'must use immutable GitHub archive tarball URL instead of github: specifier',
           ],
           [
             wf => {

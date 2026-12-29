@@ -119,6 +119,8 @@ const TG_RAW_SCHEMA_REF_RE =
   /^https:\/\/raw\.githubusercontent\.com\/[Cc][Nn][Jj]-[Dd][Ee][Vv][Ss]\/[Tt][Rr][Uu][Ss][Tt]-[Gg][Aa][Tt][Ee][Ss]\/(.+?)\/skills\/trust-gates\//;
 const TG_ARCHIVE_PKG_REF_RE =
   /https:\/\/github\.com\/[Cc][Nn][Jj]-[Dd][Ee][Vv][Ss]\/[Tt][Rr][Uu][Ss][Tt]-[Gg][Aa][Tt][Ee][Ss]\/archive\/([^\s'"`]*?)(?:\.tar\.gz)?(?=$|[\s'"`])/g;
+const TG_LEGACY_GITHUB_PKG_RE =
+  /github:[Cc][Nn][Jj]-[Dd][Ee][Vv][Ss]\/[Tt][Rr][Uu][Ss][Tt]-[Gg][Aa][Tt][Ee][Ss](?:#[^\s'"`]*)?(?=$|[\s'"`])/;
 function parsePinnedTrustGatesRunnerRef(cmd) {
   if (typeof cmd !== 'string') return null;
   const m = cmd
@@ -1318,9 +1320,7 @@ export function verifyRepo(repoRoot) {
         if (pkgRunnerRef === null) {
           errors.push(`package.json scripts.verify must invoke pinned trust-gates-run (--repo .)`);
         } else if (pkgRunnerRef !== tg.ref) {
-          errors.push(
-            `package.json scripts.verify trust-gates ref (${pkgRunnerRef || '<unpinned>'}) != .trust-gates/config.json ref (${tg.ref})`
-          );
+          errors.push(`package.json scripts.verify trust-gates ref (${pkgRunnerRef}) != .trust-gates/config.json ref (${tg.ref})`);
         }
       }
       const verifyWorkflowAbs = path.join(root, '.github/workflows/verify.yml');
@@ -1379,6 +1379,12 @@ export function verifyRepo(repoRoot) {
                     `.github/workflows/verify.yml trust-gates ref (${m[1] || '<unpinned>'}) != .trust-gates/config.json ref (${tg.ref})`
                   );
                 }
+              }
+              if (TG_LEGACY_GITHUB_PKG_RE.test(step.run)) {
+                reportedWfDrift = true;
+                errors.push(
+                  `.github/workflows/verify.yml must use immutable GitHub archive tarball URL instead of github: specifier for trust-gates`
+                );
               }
             }
           }
