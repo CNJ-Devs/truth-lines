@@ -1,0 +1,18 @@
+{
+  "$schema": "https://raw.githubusercontent.com/CNJ-Devs/trust-gates/fbd28200a42ac6331007d18ffc3a03dab3b7dd99/skills/trust-gates/assets/templates/trust-gates.schema.json",
+  "version": 2,
+  "ref": "fbd28200a42ac6331007d18ffc3a03dab3b7dd99",
+  "receiptPath": ".trust-gates/runtime/receipt.json",
+  "gates": [
+    {
+      "id": "L0:hygiene",
+      "command": "node scripts/verify-hygiene.mjs",
+      "budgetMs": 5000
+    },
+    {
+      "id": "L1:tests",
+      "command": "node --test tests/truth-lines.test.mjs",
+      "budgetMs": 30000
+    }
+  ]
+}

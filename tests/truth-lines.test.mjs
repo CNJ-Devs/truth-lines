@@ -7,6 +7,8 @@ import path from 'node:path';
 import { after, before, describe, it, mock } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+import YAML from 'yaml';
+
 import checkRollback from '../.ofidd/scripts/rollback-check.mjs';
 import {
   deriveRepoKey,
@@ -91,7 +93,9 @@ function copyMinimalRepoForHygiene(dst) {
     path.join(REPO_ROOT, '.ofidd/scripts/rollback-check.mjs'),
     path.join(dst, '.ofidd/scripts/rollback-check.mjs')
   );
-  fs.copyFileSync(path.join(REPO_ROOT, 'trust-gates.json'), path.join(dst, 'trust-gates.json'));
+  fs.mkdirSync(path.join(dst, '.trust-gates'), { recursive: true });
+  fs.copyFileSync(path.join(REPO_ROOT, '.trust-gates/.gitignore'), path.join(dst, '.trust-gates/.gitignore'));
+  fs.copyFileSync(path.join(REPO_ROOT, '.trust-gates/config.json'), path.join(dst, '.trust-gates/config.json'));
   fs.copyFileSync(path.join(REPO_ROOT, 'README.md'), path.join(dst, 'README.md'));
   fs.copyFileSync(path.join(REPO_ROOT, 'AGENTS.md'), path.join(dst, 'AGENTS.md'));
   fs.copyFileSync(path.join(REPO_ROOT, 'LICENSE'), path.join(dst, 'LICENSE'));
@@ -959,7 +963,7 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
           ["const r = require(dynamicPath);\nconsole.log(r);\n", 'dynamic or computed require()'],
           ["import x from '../../../scripts/verify-hygiene.mjs';\nconsole.log(x);\n", 'relative import escapes'],
           ["await import('./%2E%2E/%2E%2E/%2E%2E/scripts/verify-hygiene.mjs');\n", 'relative import escapes'],
-          ["const cfg = require('./#/../../../../trust-gates.json');\nconsole.log(cfg);\n", 'relative import escapes'],
+          ["const cfg = require('./#/../../../../.trust-gates/config.json');\nconsole.log(cfg);\n", 'relative import escapes'],
           ["import './\\x2e./../../scripts/verify-hygiene.mjs';\n", 'relative import escapes'],
           ["await import(`./\\x2e\\x2e/\\x2e\\x2e/outside.mjs`);\n", 'relative import escapes'],
         ]) {
@@ -1344,6 +1348,8 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
         ['node_modules/\n.ofidd/\n', 'must not ignore tracked .ofidd/'],
         ['node_modules/\n.ofidd/*\n', 'must not ignore tracked .ofidd/'],
         ['node_modules/\n.ofidd/.gitignore\n', 'must not ignore tracked .ofidd/'],
+        ['node_modules/\n.trust-gates/\n', 'must not ignore tracked .trust-gates/'],
+        ['node_modules/\n.trust-gates/.gitignore\n', 'must not ignore tracked .trust-gates/'],
       ]) {
         fs.writeFileSync(giFile, badGi, 'utf8');
         assert.ok(verifyRepo(dir).errors.some(e => e.includes(expectedErr)), `Expected ${expectedErr} for .gitignore: ${JSON.stringify(badGi)}`);
@@ -1426,6 +1432,337 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
         );
         assert.equal(verifyRepo(dir).ok, true, verifyRepo(dir).errors.join('; '));
         fs.writeFileSync(refBasis, origRefBasis, 'utf8');
+      }
+
+      // 13. .trust-gates/ v2 config schema, pin parity, dual-config guard, and .trust-gates/.gitignore checks
+      {
+        const tgCfgPath = path.join(dir, '.trust-gates/config.json');
+        const tgGiPath = path.join(dir, '.trust-gates/.gitignore');
+        const pkgPath = path.join(dir, 'package.json');
+        const wfPath = path.join(dir, '.github/workflows/verify.yml');
+        const legacyTgPath = path.join(dir, 'trust-gates.json');
+        const origTgCfgRaw = fs.readFileSync(tgCfgPath, 'utf8');
+        const origTgCfg = JSON.parse(origTgCfgRaw);
+        const origTgGiRaw = fs.readFileSync(tgGiPath, 'utf8');
+        const origPkgRaw = fs.readFileSync(pkgPath, 'utf8');
+        const origPkg = JSON.parse(origPkgRaw);
+        const origWfRaw = fs.readFileSync(wfPath, 'utf8');
+
+        // Positive variants: omitted receiptPath, null receiptPath, valid rulesFile, allowSkipped, SemVer & SHA-256 refs (with synced pins)
+        for (const [mutator, pinRef] of [
+          [c => { delete c.receiptPath; }, origTgCfg.ref],
+          [c => { c.receiptPath = null; }, origTgCfg.ref],
+          [c => { c.rulesFile = '.trust-gates/rules.md'; c.gates[0].allowSkipped = false; }, origTgCfg.ref],
+          [
+            c => {
+              c.ref = 'v0.2.0';
+              c.$schema = 'https://raw.githubusercontent.com/CNJ-Devs/trust-gates/v0.2.0/skills/trust-gates/assets/templates/trust-gates.schema.json';
+            },
+            'v0.2.0',
+          ],
+          [
+            c => {
+              const sha256 = 'a'.repeat(64);
+              c.ref = sha256;
+              c.$schema = `https://raw.githubusercontent.com/CNJ-Devs/trust-gates/${sha256}/skills/trust-gates/assets/templates/trust-gates.schema.json`;
+            },
+            'a'.repeat(64),
+          ],
+        ]) {
+          const c = structuredClone(origTgCfg);
+          mutator(c);
+          fs.writeFileSync(tgCfgPath, `${JSON.stringify(c, null, 2)}\n`, 'utf8');
+          const p = structuredClone(origPkg);
+          p.scripts.verify = p.scripts.verify.replace(origTgCfg.ref, pinRef);
+          fs.writeFileSync(pkgPath, `${JSON.stringify(p, null, 2)}\n`, 'utf8');
+          fs.writeFileSync(wfPath, origWfRaw.replaceAll(origTgCfg.ref, pinRef), 'utf8');
+          const r = verifyRepo(dir);
+          assert.equal(r.ok, true, `Expected valid v2 config (${pinRef}): ${r.errors.join('; ')}`);
+        }
+        fs.writeFileSync(tgCfgPath, origTgCfgRaw, 'utf8');
+        fs.writeFileSync(pkgPath, origPkgRaw, 'utf8');
+        fs.writeFileSync(wfPath, origWfRaw, 'utf8');
+
+        // Negative v2 schema & gate cases
+        for (const [mutator, expectedErr] of [
+          [c => { c.version = 1; }, 'must conform to Trust Gates v2 config schema'],
+          [c => { c.extra = true; }, 'contains unknown key "extra"'],
+          [c => { c.$schema = 'https://example.com/bad schema.json'; }, 'must conform to Trust Gates v2 config schema'],
+          [c => { c.ref = 'main'; }, 'must conform to Trust Gates v2 config schema'],
+          [c => { c.ref = 'v1.0.0-rc.lock'; }, 'must conform to Trust Gates v2 config schema'],
+          [c => { delete c.ref; }, 'must conform to Trust Gates v2 config schema'],
+          [c => { c.receiptPath = ''; }, 'must conform to Trust Gates v2 config schema'],
+          [c => { c.receiptPath = ' .trust-gates/runtime/receipt.json'; }, 'must conform to Trust Gates v2 config schema'],
+          [c => { c.receiptPath = '.trust-gates/runtime/'; }, 'must conform to Trust Gates v2 config schema'],
+          [c => { c.receiptPath = '.trust-gates/runtime/..'; }, 'must conform to Trust Gates v2 config schema'],
+          [c => { c.receiptPath = '~'; }, 'must conform to Trust Gates v2 config schema'],
+          [c => { c.receiptPath = '~/'; }, 'must conform to Trust Gates v2 config schema'],
+          [c => { c.receiptPath = 'a\nb.json'; }, 'must conform to Trust Gates v2 config schema'],
+          [c => { c.rulesFile = '../escape.md'; }, 'must conform to Trust Gates v2 config schema'],
+          [c => { c.rulesFile = '.git/rules.md'; }, 'must conform to Trust Gates v2 config schema'],
+          [c => { c.rulesFile = '.trust-gates/rules.txt'; }, 'must conform to Trust Gates v2 config schema'],
+          [c => { c.rulesFile = '.md'; }, 'must conform to Trust Gates v2 config schema'],
+          [c => { c.gates = []; }, 'must declare at least one gate'],
+          [c => { c.gates[0].extra = 1; }, 'contains malformed gate entry'],
+          [c => { c.gates[0][''] = 1; }, 'contains malformed gate entry'],
+          [c => { c.gates[0].id = 'bad\0id'; }, 'contains malformed gate entry'],
+          [c => { c.gates[0].budgetMs = 0; }, 'contains malformed gate entry'],
+          [c => { c.gates[0].budgetMs = 1.5; }, 'contains malformed gate entry'],
+          [c => { c.gates[0].allowSkipped = 'yes'; }, 'contains malformed gate entry'],
+          [c => { c.gates[1].id = c.gates[0].id; }, 'contains duplicate gate id'],
+          [
+            c => {
+              c.$schema =
+                'https://raw.githubusercontent.com/CNJ-Devs/trust-gates/0000000000000000000000000000000000000000/skills/trust-gates/assets/templates/trust-gates.schema.json';
+            },
+            '$schema ref',
+          ],
+        ]) {
+          const c = structuredClone(origTgCfg);
+          mutator(c);
+          fs.writeFileSync(tgCfgPath, `${JSON.stringify(c, null, 2)}\n`, 'utf8');
+          const r = verifyRepo(dir);
+          assert.ok(r.errors.some(e => e.includes(expectedErr)), `Expected ${expectedErr}, got: ${r.errors.join('; ')}`);
+        }
+        fs.writeFileSync(tgCfgPath, origTgCfgRaw, 'utf8');
+
+        // Runner invocation & pin parity in package.json & .github/workflows/verify.yml (structural YAML mutations; CRLF/name/case-independent)
+        // Lowercase owner/repo with matching case-sensitive ref + shell override precedence (safe higher-precedence shell overrides unsafe lower default)
+        {
+          const lowerPkg = structuredClone(origPkg);
+          lowerPkg.scripts.verify = `npx --yes --package=https://github.com/cnj-devs/trust-gates/archive/${origTgCfg.ref}.tar.gz -- trust-gates-run --repo .`;
+          fs.writeFileSync(pkgPath, `${JSON.stringify(lowerPkg, null, 2)}\n`, 'utf8');
+          const lowerWf = YAML.parse(origWfRaw);
+          const runnerStep = lowerWf.jobs.verify.steps.find(s => typeof s?.run === 'string' && /trust-gates-run/.test(s.run));
+          assert.ok(runnerStep, 'Expected trust-gates-run step in verify.yml');
+          runnerStep.run = `npx --yes --package=https://github.com/cnj-devs/trust-gates/archive/${origTgCfg.ref}.tar.gz -- trust-gates-run --repo .`;
+          // Step shell overrides unsafe job & workflow defaults
+          lowerWf.defaults = { run: { shell: 'bash -n {0}' } };
+          lowerWf.jobs.verify.defaults = { run: { shell: 'bash -n {0}' } };
+          runnerStep.shell = 'bash';
+          fs.writeFileSync(wfPath, YAML.stringify(lowerWf), 'utf8');
+          assert.equal(verifyRepo(dir).ok, true, verifyRepo(dir).errors.join('; '));
+          // Job default shell overrides unsafe workflow default when step shell is unset
+          delete runnerStep.shell;
+          lowerWf.jobs.verify.defaults = { run: { shell: 'bash' } };
+          fs.writeFileSync(wfPath, YAML.stringify(lowerWf), 'utf8');
+          assert.equal(verifyRepo(dir).ok, true, verifyRepo(dir).errors.join('; '));
+          fs.writeFileSync(pkgPath, origPkgRaw, 'utf8');
+          fs.writeFileSync(wfPath, origWfRaw, 'utf8');
+        }
+
+        for (const [badVerify, expectedErr] of [
+          [
+            'npx --yes --package=https://github.com/CNJ-Devs/trust-gates/archive/0000000000000000000000000000000000000000.tar.gz -- trust-gates-run --repo .',
+            'package.json scripts.verify trust-gates ref',
+          ],
+          [
+            'npx --yes --package=https://github.com/cnj-devs/trust-gates/archive/0000000000000000000000000000000000000000.tar.gz -- trust-gates-run --repo .',
+            'package.json scripts.verify trust-gates ref',
+          ],
+          [
+            `npx --yes --package=github:CNJ-Devs/trust-gates#${origTgCfg.ref} -- trust-gates-run --repo .`,
+            'package.json scripts.verify must invoke pinned trust-gates-run',
+          ],
+          [
+            `npx --yes --package=https://github.com/CNJ-Devs/trust-gates/archive/${origTgCfg.ref} -- trust-gates-run --repo .`,
+            'package.json scripts.verify must invoke pinned trust-gates-run',
+          ],
+          [
+            `npx --yes --package=https://github.com/OtherOrg/trust-gates/archive/${origTgCfg.ref}.tar.gz -- trust-gates-run --repo .`,
+            'package.json scripts.verify must invoke pinned trust-gates-run',
+          ],
+          [
+            `npx --yes --package=https://github.com/CNJ-Devs/trust-gates/archive/${origTgCfg.ref}.tar.gz -- trust-gates-check --repo .`,
+            'package.json scripts.verify must invoke pinned trust-gates-run',
+          ],
+          [undefined, 'package.json scripts.verify must invoke pinned trust-gates-run'],
+        ]) {
+          const p = structuredClone(origPkg);
+          if (badVerify === undefined) delete p.scripts.verify;
+          else p.scripts.verify = badVerify;
+          fs.writeFileSync(pkgPath, `${JSON.stringify(p, null, 2)}\n`, 'utf8');
+          assert.ok(verifyRepo(dir).errors.some(e => e.includes(expectedErr)), `Expected ${expectedErr} for scripts.verify=${badVerify}`);
+        }
+        fs.writeFileSync(pkgPath, origPkgRaw, 'utf8');
+
+        const parsedOrigWf = YAML.parse(origWfRaw);
+        const runnerStepIdx = parsedOrigWf.jobs.verify.steps.findIndex(
+          s => typeof s?.run === 'string' && /trust-gates-run/.test(s.run)
+        );
+        assert.ok(runnerStepIdx >= 0, 'Expected trust-gates-run step in verify.yml');
+        for (const [mutateWf, expectedErr] of [
+          [
+            wf => {
+              wf.jobs.verify.steps[runnerStepIdx].run =
+                'npx --yes --package=https://github.com/CNJ-Devs/trust-gates/archive/0000000000000000000000000000000000000000.tar.gz -- trust-gates-run --repo .';
+            },
+            '.github/workflows/verify.yml trust-gates ref',
+          ],
+          [
+            wf => {
+              wf.jobs.verify.steps[runnerStepIdx].run =
+                'npx --yes --package=https://github.com/CNJ-Devs/trust-gates/archive/.tar.gz -- trust-gates-run --repo .';
+            },
+            'must use canonical pinned archive tarball trust-gates-run',
+          ],
+          [
+            wf => {
+              wf.jobs.verify.steps[runnerStepIdx].run =
+                `npx --yes --package=github:CNJ-Devs/trust-gates#${origTgCfg.ref} -- trust-gates-run --repo .`;
+            },
+            'must use canonical pinned archive tarball trust-gates-run',
+          ],
+          [
+            wf => {
+              wf.jobs.verify.steps.push({
+                name: 'Extra drifted legacy step',
+                run: 'npx --yes --package=github:CNJ-Devs/trust-gates#v0.1.0 -- trust-gates-run --repo .',
+              });
+            },
+            'must use canonical pinned archive tarball trust-gates-run',
+          ],
+          [
+            wf => {
+              wf.jobs.verify.steps.push({
+                name: 'Extra legacy .git step',
+                run: 'npx --yes --package=github:CNJ-Devs/trust-gates.git#main -- trust-gates-run --repo .',
+              });
+            },
+            'must use canonical pinned archive tarball trust-gates-run',
+          ],
+          [
+            wf => {
+              wf.jobs.extra = {
+                'runs-on': 'ubuntu-latest',
+                steps: [
+                  {
+                    run: 'npx --yes --package=github:CNJ-Devs/trust-gates.git#main -- trust-gates-run --repo .',
+                  },
+                ],
+              };
+            },
+            'must use canonical pinned archive tarball trust-gates-run',
+          ],
+          [
+            wf => {
+              wf.jobs.verify.steps[runnerStepIdx].run =
+                `npx --yes --package=https://github.com/CNJ-Devs/trust-gates/archive/${origTgCfg.ref}.tar.gz -- trust-gates-check --repo .`;
+            },
+            'must use canonical pinned archive tarball trust-gates-run',
+          ],
+          [
+            wf => {
+              wf.jobs.verify.steps[runnerStepIdx].run = 'node scripts/verify-hygiene.mjs';
+            },
+            '.github/workflows/verify.yml jobs.verify must include an unconditional pinned trust-gates-run',
+          ],
+          [
+            wf => {
+              wf.jobs.verify.steps[runnerStepIdx].if = 'false';
+            },
+            '.github/workflows/verify.yml jobs.verify must include an unconditional pinned trust-gates-run',
+          ],
+          [
+            wf => {
+              wf.jobs.verify.steps[runnerStepIdx]['continue-on-error'] = true;
+            },
+            '.github/workflows/verify.yml jobs.verify must include an unconditional pinned trust-gates-run',
+          ],
+          [
+            wf => {
+              wf.jobs.verify.if = 'false';
+            },
+            '.github/workflows/verify.yml jobs.verify must include an unconditional pinned trust-gates-run',
+          ],
+          [
+            wf => {
+              wf.jobs.verify['continue-on-error'] = true;
+            },
+            '.github/workflows/verify.yml jobs.verify must include an unconditional pinned trust-gates-run',
+          ],
+          [
+            wf => {
+              wf.jobs.verify.steps[runnerStepIdx].shell = 'bash -n {0}';
+            },
+            '.github/workflows/verify.yml jobs.verify must include an unconditional pinned trust-gates-run',
+          ],
+          [
+            wf => {
+              delete wf.jobs.verify.steps[runnerStepIdx].shell;
+              wf.jobs.verify.defaults = { run: { shell: 'bash -n {0}' } };
+            },
+            '.github/workflows/verify.yml jobs.verify must include an unconditional pinned trust-gates-run',
+          ],
+          [
+            wf => {
+              delete wf.jobs.verify.steps[runnerStepIdx].shell;
+              if (wf.jobs.verify.defaults?.run) delete wf.jobs.verify.defaults.run.shell;
+              wf.defaults = { run: { shell: 'bash -n {0}' } };
+            },
+            '.github/workflows/verify.yml jobs.verify must include an unconditional pinned trust-gates-run',
+          ],
+        ]) {
+          const wf = structuredClone(parsedOrigWf);
+          mutateWf(wf);
+          fs.writeFileSync(wfPath, YAML.stringify(wf), 'utf8');
+          assert.ok(verifyRepo(dir).errors.some(e => e.includes(expectedErr)), `Expected ${expectedErr}`);
+        }
+        // Comment-only pinned command in YAML must not satisfy the runner check
+        {
+          const wfNoRunner = structuredClone(parsedOrigWf);
+          wfNoRunner.jobs.verify.steps[runnerStepIdx].run = 'node scripts/verify-hygiene.mjs';
+          const commentedWf = `${YAML.stringify(wfNoRunner)}# run: npx --yes --package=https://github.com/CNJ-Devs/trust-gates/archive/${origTgCfg.ref}.tar.gz -- trust-gates-run --repo .\n`;
+          fs.writeFileSync(wfPath, commentedWf, 'utf8');
+          assert.ok(
+            verifyRepo(dir).errors.some(e =>
+              e.includes('.github/workflows/verify.yml jobs.verify must include an unconditional pinned trust-gates-run')
+            )
+          );
+        }
+        fs.writeFileSync(wfPath, origWfRaw, 'utf8');
+
+        // Legacy dual-config guard: regular file AND dangling symlink must fail closed
+        fs.writeFileSync(legacyTgPath, '{"version":1}\n', 'utf8');
+        assert.ok(verifyRepo(dir).errors.some(e => e.includes('Legacy root trust-gates.json must not coexist')));
+        fs.unlinkSync(legacyTgPath);
+        if (process.platform !== 'win32') {
+          fs.symlinkSync('nonexistent-legacy-target.json', legacyTgPath);
+          assert.ok(verifyRepo(dir).errors.some(e => e.includes('Legacy root trust-gates.json must not coexist')));
+          fs.unlinkSync(legacyTgPath);
+        }
+
+        // .trust-gates/.gitignore existence, non-symlink regularity, required entries, weakening negations, whitespace parity, effective ignore, and overbroad wildcard
+        fs.unlinkSync(tgGiPath);
+        const rMissingTgGi = verifyRepo(dir);
+        assert.ok(rMissingTgGi.errors.some(e => e.includes('Missing or unsafe required file: .trust-gates/.gitignore')));
+        assert.ok(rMissingTgGi.errors.some(e => e.includes('.trust-gates/.gitignore must effectively ignore')));
+
+        if (process.platform !== 'win32') {
+          fs.symlinkSync('../.gitignore', tgGiPath);
+          assert.ok(verifyRepo(dir).errors.some(e => e.includes('Missing or unsafe required file: .trust-gates/.gitignore')));
+          fs.unlinkSync(tgGiPath);
+        }
+
+        // Non-weakening negation (!config.json) matches upstream runner and must remain valid
+        fs.writeFileSync(tgGiPath, '*.local.*\nruntime/\n!config.json\n', 'utf8');
+        assert.equal(verifyRepo(dir).ok, true, verifyRepo(dir).errors.join('; '));
+
+        for (const [badTgGi, expectedErr] of [
+          ['*.local.*\n', 'missing or weakening negated entries'],
+          ['runtime/\n', 'missing or weakening negated entries'],
+          ['*.local.*\nruntime/ \n', 'missing or weakening negated entries'],
+          ['*.local.*\nruntime/\n!runtime/\n', 'missing or weakening negated entries'],
+          ['*.local.*\nruntime/\n !runtime/\n', 'missing or weakening negated entries'],
+          ['*.local.*\nruntime/\n!*.local.*\n', 'missing or weakening negated entries'],
+          ['\uFEFF*.local.*\nruntime/\n', 'UTF-8 BOM'],
+          ['*.local.*\nruntime/\n*\n', 'must not ignore tracked .trust-gates/'],
+        ]) {
+          fs.writeFileSync(tgGiPath, badTgGi, 'utf8');
+          const r = verifyRepo(dir);
+          assert.ok(r.errors.some(e => e.includes(expectedErr)), `Expected ${expectedErr} for .trust-gates/.gitignore: ${JSON.stringify(badTgGi)}`);
+        }
+        fs.writeFileSync(tgGiPath, origTgGiRaw, 'utf8');
       }
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
