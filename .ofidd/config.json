@@ -1,7 +1,7 @@
 {
-  "$schema": "https://raw.githubusercontent.com/CNJ-Devs/ofidd/1aa5db1893127da53115a75bacc95dd015b1b52d/skills/ofidd/assets/templates/ofidd.schema.json",
+  "$schema": "https://raw.githubusercontent.com/CNJ-Devs/ofidd/e8b4391e40b6dccb8a035e2dabffd8a222b202ca/skills/ofidd/assets/templates/ofidd.schema.json",
   "version": 1,
-  "ref": "1aa5db1893127da53115a75bacc95dd015b1b52d",
+  "ref": "e8b4391e40b6dccb8a035e2dabffd8a222b202ca",
   "host": "github",
   "templates": {
     ".github/ISSUE_TEMPLATE/bug.yml": "sha256:ff4ab848313a45b7f46788661d5114958550e23f3488a27ec9ee1aa54d576d79",
