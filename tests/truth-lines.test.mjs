@@ -1527,7 +1527,7 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
         fs.writeFileSync(tgCfgPath, origTgCfgRaw, 'utf8');
 
         // Runner invocation & pin parity in package.json & .github/workflows/verify.yml (structural YAML mutations; CRLF/name/case-independent)
-        // Lowercase owner/repo with matching case-sensitive ref must pass in both package.json and verify.yml
+        // Lowercase owner/repo with matching case-sensitive ref + shell override precedence (safe higher-precedence shell overrides unsafe lower default)
         {
           const lowerPkg = structuredClone(origPkg);
           lowerPkg.scripts.verify = `npx --yes --package=github:cnj-devs/trust-gates#${origTgCfg.ref} -- trust-gates-run --repo .`;
@@ -1536,7 +1536,15 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
           const runnerStep = lowerWf.jobs.verify.steps.find(s => typeof s?.run === 'string' && /trust-gates-run/.test(s.run));
           assert.ok(runnerStep, 'Expected trust-gates-run step in verify.yml');
           runnerStep.run = `npx --yes --package=github:cnj-devs/trust-gates#${origTgCfg.ref} -- trust-gates-run --repo .`;
+          // Step shell overrides unsafe job & workflow defaults
+          lowerWf.defaults = { run: { shell: 'bash -n {0}' } };
+          lowerWf.jobs.verify.defaults = { run: { shell: 'bash -n {0}' } };
           runnerStep.shell = 'bash';
+          fs.writeFileSync(wfPath, YAML.stringify(lowerWf), 'utf8');
+          assert.equal(verifyRepo(dir).ok, true, verifyRepo(dir).errors.join('; '));
+          // Job default shell overrides unsafe workflow default when step shell is unset
+          delete runnerStep.shell;
+          lowerWf.jobs.verify.defaults = { run: { shell: 'bash' } };
           fs.writeFileSync(wfPath, YAML.stringify(lowerWf), 'utf8');
           assert.equal(verifyRepo(dir).ok, true, verifyRepo(dir).errors.join('; '));
           fs.writeFileSync(pkgPath, origPkgRaw, 'utf8');
@@ -1635,12 +1643,15 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
           ],
           [
             wf => {
+              delete wf.jobs.verify.steps[runnerStepIdx].shell;
               wf.jobs.verify.defaults = { run: { shell: 'bash -n {0}' } };
             },
             '.github/workflows/verify.yml jobs.verify must include an unconditional pinned trust-gates-run',
           ],
           [
             wf => {
+              delete wf.jobs.verify.steps[runnerStepIdx].shell;
+              if (wf.jobs.verify.defaults?.run) delete wf.jobs.verify.defaults.run.shell;
               wf.defaults = { run: { shell: 'bash -n {0}' } };
             },
             '.github/workflows/verify.yml jobs.verify must include an unconditional pinned trust-gates-run',
