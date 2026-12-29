@@ -91,7 +91,9 @@ function copyMinimalRepoForHygiene(dst) {
     path.join(REPO_ROOT, '.ofidd/scripts/rollback-check.mjs'),
     path.join(dst, '.ofidd/scripts/rollback-check.mjs')
   );
-  fs.copyFileSync(path.join(REPO_ROOT, 'trust-gates.json'), path.join(dst, 'trust-gates.json'));
+  fs.mkdirSync(path.join(dst, '.trust-gates'), { recursive: true });
+  fs.copyFileSync(path.join(REPO_ROOT, '.trust-gates/.gitignore'), path.join(dst, '.trust-gates/.gitignore'));
+  fs.copyFileSync(path.join(REPO_ROOT, '.trust-gates/config.json'), path.join(dst, '.trust-gates/config.json'));
   fs.copyFileSync(path.join(REPO_ROOT, 'README.md'), path.join(dst, 'README.md'));
   fs.copyFileSync(path.join(REPO_ROOT, 'AGENTS.md'), path.join(dst, 'AGENTS.md'));
   fs.copyFileSync(path.join(REPO_ROOT, 'LICENSE'), path.join(dst, 'LICENSE'));
@@ -959,7 +961,7 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
           ["const r = require(dynamicPath);\nconsole.log(r);\n", 'dynamic or computed require()'],
           ["import x from '../../../scripts/verify-hygiene.mjs';\nconsole.log(x);\n", 'relative import escapes'],
           ["await import('./%2E%2E/%2E%2E/%2E%2E/scripts/verify-hygiene.mjs');\n", 'relative import escapes'],
-          ["const cfg = require('./#/../../../../trust-gates.json');\nconsole.log(cfg);\n", 'relative import escapes'],
+          ["const cfg = require('./#/../../../../.trust-gates/config.json');\nconsole.log(cfg);\n", 'relative import escapes'],
           ["import './\\x2e./../../scripts/verify-hygiene.mjs';\n", 'relative import escapes'],
           ["await import(`./\\x2e\\x2e/\\x2e\\x2e/outside.mjs`);\n", 'relative import escapes'],
         ]) {
@@ -1344,6 +1346,8 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
         ['node_modules/\n.ofidd/\n', 'must not ignore tracked .ofidd/'],
         ['node_modules/\n.ofidd/*\n', 'must not ignore tracked .ofidd/'],
         ['node_modules/\n.ofidd/.gitignore\n', 'must not ignore tracked .ofidd/'],
+        ['node_modules/\n.trust-gates/\n', 'must not ignore tracked .trust-gates/'],
+        ['node_modules/\n.trust-gates/.gitignore\n', 'must not ignore tracked .trust-gates/'],
       ]) {
         fs.writeFileSync(giFile, badGi, 'utf8');
         assert.ok(verifyRepo(dir).errors.some(e => e.includes(expectedErr)), `Expected ${expectedErr} for .gitignore: ${JSON.stringify(badGi)}`);

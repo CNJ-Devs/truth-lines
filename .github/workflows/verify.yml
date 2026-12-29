@@ -24,7 +24,5 @@ jobs:
           cache: npm
       - name: Install repository verification devDependencies
         run: npm ci
-      - name: Check JS syntax, JSON, DAG, headers, neutrality, and markdown hygiene
-        run: node scripts/verify-hygiene.mjs
-      - name: Run unit tests
-        run: node --test tests/truth-lines.test.mjs
+      - name: Run Trust Gates baseline
+        run: npx --yes --package=github:CNJ-Devs/trust-gates#63782576ab60543d79f973da657bf03270129ac4 -- trust-gates-run --repo .

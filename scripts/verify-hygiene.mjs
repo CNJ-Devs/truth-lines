@@ -33,7 +33,7 @@ const REQUIRED_JSON_FILES = [
   '.claude-plugin/plugin.json',
   '.claude-plugin/marketplace.json',
   '.ofidd/config.json',
-  'trust-gates.json',
+  '.trust-gates/config.json',
   'package.json',
 ];
 const FORBIDDEN_RUNTIME_DEP_FIELDS = [
@@ -823,9 +823,13 @@ function verifyEffectiveGitignore(root, skillFiles, errors) {
     '--stdin',
   ];
   const mustIgnoreProbes = ['node_modules/', 'node_modules/pkg/package.json', 'node_modules/pkg/index.js'];
-  const governanceProbes = ['.ofidd/.gitignore', '.ofidd/config.json', '.ofidd/scripts/rollback-check.mjs'].filter(p =>
-    fs.existsSync(path.join(root, p))
-  );
+  const governanceProbes = [
+    '.ofidd/.gitignore',
+    '.ofidd/config.json',
+    '.ofidd/scripts/rollback-check.mjs',
+    '.trust-gates/.gitignore',
+    '.trust-gates/config.json',
+  ].filter(p => fs.existsSync(path.join(root, p)));
   const skillProbes = skillFiles.map(abs => path.relative(root, abs).replace(/\\/g, '/'));
   const allProbes = [...mustIgnoreProbes, ...governanceProbes, ...skillProbes];
 
@@ -848,7 +852,8 @@ function verifyEffectiveGitignore(root, skillFiles, errors) {
   }
   for (const p of governanceProbes) {
     if (ignored.has(p)) {
-      errors.push(`.gitignore must not ignore tracked .ofidd/ governance file (${p})`);
+      const dirLabel = p.startsWith('.trust-gates/') ? '.trust-gates/' : '.ofidd/';
+      errors.push(`.gitignore must not ignore tracked ${dirLabel} governance file (${p})`);
     }
   }
   for (const p of skillProbes) {
@@ -1203,20 +1208,31 @@ export function verifyRepo(repoRoot) {
     }
   }
 
-  const tg = parsedJson.get('trust-gates.json');
+  const tg = parsedJson.get('.trust-gates/config.json');
   if (tg) {
-    if (tg.version !== 1 || typeof tg.receiptPath !== 'string' || !tg.receiptPath.trim()) {
-      errors.push(`trust-gates.json must declare version: 1 and a non-empty receiptPath`);
+    const validTgRef =
+      typeof tg.ref === 'string' &&
+      (/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(tg.ref) ||
+        (!tg.ref.endsWith('.lock') && SEMVER_RE.test(tg.ref.replace(/^(?:refs\/tags\/)?v?/, ''))));
+    const validReceiptPath =
+      tg.receiptPath === undefined ||
+      tg.receiptPath === null ||
+      (typeof tg.receiptPath === 'string' && tg.receiptPath.trim().length > 0);
+    if (tg.version !== 2 || !validTgRef || !validReceiptPath) {
+      errors.push(`.trust-gates/config.json must declare version: 2, an immutable ref, and a valid receiptPath`);
     }
     if (!Array.isArray(tg.gates) || tg.gates.length === 0) {
-      errors.push(`trust-gates.json must declare at least one gate`);
+      errors.push(`.trust-gates/config.json must declare at least one gate`);
     } else {
       for (const g of tg.gates) {
         if (!isPlainObject(g) || typeof g.id !== 'string' || !g.id.trim() || typeof g.command !== 'string' || !g.command.trim()) {
-          errors.push(`trust-gates.json contains malformed gate entry`);
+          errors.push(`.trust-gates/config.json contains malformed gate entry`);
         }
       }
     }
+  }
+  if (fs.existsSync(path.join(root, 'trust-gates.json'))) {
+    errors.push(`Legacy root trust-gates.json must not coexist with .trust-gates/config.json`);
   }
 
   // 3. SKILL.md YAML 1.2 frontmatter + required mode playbooks
