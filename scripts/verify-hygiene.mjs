@@ -105,6 +105,17 @@ function stripTrailingUnescapedSpaces(line) {
   return line.slice(0, end);
 }
 const REQUIRED_SKILL_GITIGNORE_ENTRIES = Object.freeze(['*.local.*', 'prep/', 'runtime/']);
+const REQUIRED_TRUST_GATES_GITIGNORE_ENTRIES = Object.freeze(['*.local.*', 'runtime/']);
+const ALLOWED_TRUST_GATES_CONFIG_KEYS = new Set(['$schema', 'version', 'ref', 'receiptPath', 'rulesFile', 'gates']);
+const ALLOWED_TRUST_GATES_GATE_KEYS = new Set(['id', 'command', 'budgetMs', 'allowSkipped']);
+const TG_SCHEMA_URL_RE = /^[^\s\u0000-\u001f\u007f\u0085\u2028\u2029]+$/;
+const TG_RECEIPT_PATH_RE =
+  /^[^\s\u0000-\u001f\u007f\u0085\u2028\u2029](?:[^\u0000-\u001f\u007f\u0085\u2028\u2029]*[^\s\u0000-\u001f\u007f\u0085\u2028\u2029])?$/;
+const TG_REPO_REL_PATH_RE =
+  /^[^/\\\s\u0000-\u001f\u007f\u0085\u2028\u2029](?:[^\\\u0000-\u001f\u007f\u0085\u2028\u2029]*[^/\\\s\u0000-\u001f\u007f\u0085\u2028\u2029])?$/;
+const TG_NON_EMPTY_NO_NUL_RE = /^[^\u0000]*[^\s\u0000][^\u0000]*$/;
+const TG_RAW_SCHEMA_REF_RE = /^https:\/\/raw\.githubusercontent\.com\/CNJ-Devs\/trust-gates\/(.+?)\/skills\/trust-gates\//;
+const TG_GITHUB_PKG_REF_RE = /github:CNJ-Devs\/trust-gates(?:#([^\s'"`]*))?(?=$|[\s'"`])/g;
 const SKILL_WIDE_FORBIDDEN_RE =
   /\b(iplex|ipscout|ipvise|upfledge|AskUserQuestion|request_user_input_async|clock\.sleep|CLAUDE\.md)\b/i;
 // Catch macOS (/Users/<name>), Linux (/home/<name>), and Windows (C:\Users\<name>) home paths
@@ -823,6 +834,7 @@ function verifyEffectiveGitignore(root, skillFiles, errors) {
     '--stdin',
   ];
   const mustIgnoreProbes = ['node_modules/', 'node_modules/pkg/package.json', 'node_modules/pkg/index.js'];
+  const trustGatesIgnoreProbes = ['.trust-gates/config.local.json', '.trust-gates/runtime/receipt.json'];
   const governanceProbes = [
     '.ofidd/.gitignore',
     '.ofidd/config.json',
@@ -831,7 +843,7 @@ function verifyEffectiveGitignore(root, skillFiles, errors) {
     '.trust-gates/config.json',
   ].filter(p => fs.existsSync(path.join(root, p)));
   const skillProbes = skillFiles.map(abs => path.relative(root, abs).replace(/\\/g, '/'));
-  const allProbes = [...mustIgnoreProbes, ...governanceProbes, ...skillProbes];
+  const allProbes = [...mustIgnoreProbes, ...trustGatesIgnoreProbes, ...governanceProbes, ...skillProbes];
 
   const run = spawnSync('git', gitArgs, {
     cwd: root,
@@ -848,6 +860,11 @@ function verifyEffectiveGitignore(root, skillFiles, errors) {
     if (!ignored.has(p)) {
       errors.push(`.gitignore must effectively ignore ${p}`);
       break;
+    }
+  }
+  for (const p of trustGatesIgnoreProbes) {
+    if (!ignored.has(p)) {
+      errors.push(`.trust-gates/.gitignore must effectively ignore ${p}`);
     }
   }
   for (const p of governanceProbes) {
@@ -1210,6 +1227,13 @@ export function verifyRepo(repoRoot) {
 
   const tg = parsedJson.get('.trust-gates/config.json');
   if (tg) {
+    for (const key of Object.keys(tg)) {
+      if (!ALLOWED_TRUST_GATES_CONFIG_KEYS.has(key)) {
+        errors.push(`.trust-gates/config.json contains unknown key ${JSON.stringify(key)}`);
+      }
+    }
+    const validTgSchema =
+      tg.$schema === undefined || (typeof tg.$schema === 'string' && TG_SCHEMA_URL_RE.test(tg.$schema));
     const validTgRef =
       typeof tg.ref === 'string' &&
       (/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(tg.ref) ||
@@ -1217,21 +1241,107 @@ export function verifyRepo(repoRoot) {
     const validReceiptPath =
       tg.receiptPath === undefined ||
       tg.receiptPath === null ||
-      (typeof tg.receiptPath === 'string' && tg.receiptPath.trim().length > 0);
-    if (tg.version !== 2 || !validTgRef || !validReceiptPath) {
-      errors.push(`.trust-gates/config.json must declare version: 2, an immutable ref, and a valid receiptPath`);
+      (typeof tg.receiptPath === 'string' &&
+        TG_RECEIPT_PATH_RE.test(tg.receiptPath) &&
+        !/^~(?:[\\/]+)?$/.test(tg.receiptPath) &&
+        !/[\\/]$/.test(tg.receiptPath) &&
+        !/(?:^|[\\/])\.{1,2}$/.test(tg.receiptPath));
+    const validRulesFile =
+      tg.rulesFile === undefined ||
+      (typeof tg.rulesFile === 'string' &&
+        TG_REPO_REL_PATH_RE.test(tg.rulesFile) &&
+        !/(?:^|\/)\.\.?(?:\/|$)/.test(tg.rulesFile) &&
+        !/(?:^|\/)\.[Gg][Ii][Tt]\.*(?:\/|$)/.test(tg.rulesFile) &&
+        !/^[A-Za-z]:/.test(tg.rulesFile) &&
+        !/\/\//.test(tg.rulesFile) &&
+        /[^/]\.(?:[Mm][Dd]|[Mm][Aa][Rr][Kk][Dd][Oo][Ww][Nn])$/.test(tg.rulesFile));
+    if (tg.version !== 2 || !validTgSchema || !validTgRef || !validReceiptPath || !validRulesFile) {
+      errors.push(`.trust-gates/config.json must conform to Trust Gates v2 config schema`);
     }
     if (!Array.isArray(tg.gates) || tg.gates.length === 0) {
       errors.push(`.trust-gates/config.json must declare at least one gate`);
     } else {
+      const seenGateIds = new Set();
       for (const g of tg.gates) {
-        if (!isPlainObject(g) || typeof g.id !== 'string' || !g.id.trim() || typeof g.command !== 'string' || !g.command.trim()) {
+        if (!isPlainObject(g)) {
           errors.push(`.trust-gates/config.json contains malformed gate entry`);
+          continue;
+        }
+        const unknownGateKey = Object.keys(g).find(k => !ALLOWED_TRUST_GATES_GATE_KEYS.has(k));
+        const validId = typeof g.id === 'string' && TG_NON_EMPTY_NO_NUL_RE.test(g.id);
+        const validCmd = typeof g.command === 'string' && TG_NON_EMPTY_NO_NUL_RE.test(g.command);
+        const validBudget = g.budgetMs === undefined || (Number.isInteger(g.budgetMs) && g.budgetMs >= 1);
+        const validAllowSkipped = g.allowSkipped === undefined || typeof g.allowSkipped === 'boolean';
+        if (unknownGateKey || !validId || !validCmd || !validBudget || !validAllowSkipped) {
+          errors.push(`.trust-gates/config.json contains malformed gate entry`);
+          continue;
+        }
+        if (seenGateIds.has(g.id)) {
+          errors.push(`.trust-gates/config.json contains duplicate gate id ${JSON.stringify(g.id)}`);
+        }
+        seenGateIds.add(g.id);
+      }
+    }
+    if (validTgRef) {
+      if (typeof tg.$schema === 'string') {
+        const schemaRefMatch = tg.$schema.match(TG_RAW_SCHEMA_REF_RE);
+        if (schemaRefMatch && schemaRefMatch[1] !== tg.ref) {
+          errors.push(`.trust-gates/config.json $schema ref (${schemaRefMatch[1]}) != ref (${tg.ref})`);
+        }
+      }
+      const verifyScript = isPlainObject(pkg?.scripts) && typeof pkg.scripts.verify === 'string' ? pkg.scripts.verify : '';
+      for (const m of verifyScript.matchAll(TG_GITHUB_PKG_REF_RE)) {
+        if (m[1] !== tg.ref) {
+          errors.push(
+            `package.json scripts.verify trust-gates ref (${m[1] || '<unpinned>'}) != .trust-gates/config.json ref (${tg.ref})`
+          );
+        }
+      }
+      const verifyWorkflowAbs = path.join(root, '.github/workflows/verify.yml');
+      if (isContainedRegularFile(root, verifyWorkflowAbs)) {
+        const wfRaw = fs.readFileSync(verifyWorkflowAbs, 'utf8');
+        for (const m of wfRaw.matchAll(TG_GITHUB_PKG_REF_RE)) {
+          if (m[1] !== tg.ref) {
+            errors.push(
+              `.github/workflows/verify.yml trust-gates ref (${m[1] || '<unpinned>'}) != .trust-gates/config.json ref (${tg.ref})`
+            );
+          }
         }
       }
     }
   }
-  if (fs.existsSync(path.join(root, 'trust-gates.json'))) {
+  const tgGiAbs = path.join(root, '.trust-gates/.gitignore');
+  if (!isContainedRegularFile(root, tgGiAbs)) {
+    errors.push(`Missing or unsafe required file: .trust-gates/.gitignore`);
+  } else {
+    const tgGiRaw = fs.readFileSync(tgGiAbs, 'utf8');
+    if (tgGiRaw.startsWith('\uFEFF')) {
+      errors.push(`.trust-gates/.gitignore:1: UTF-8 BOM (\\uFEFF) is not allowed`);
+    }
+    checkPrivacyLeaks('.trust-gates/.gitignore', tgGiRaw, errors);
+    const tgGiLines = tgGiRaw
+      .replace(/^\uFEFF/, '')
+      .split('\n')
+      .map(stripTrailingUnescapedSpaces)
+      .filter(l => l.length > 0 && !l.startsWith('#'));
+    const missingTgGi = REQUIRED_TRUST_GATES_GITIGNORE_ENTRIES.filter(req => !tgGiLines.includes(req));
+    const negatedTgGi = tgGiLines.filter(l => l.startsWith('!'));
+    if (missingTgGi.length > 0 || negatedTgGi.length > 0) {
+      errors.push(
+        `.trust-gates/.gitignore: missing or negated required entries (${[...missingTgGi, ...negatedTgGi].join(', ')})`
+      );
+    }
+  }
+  let legacyTgExists = false;
+  try {
+    fs.lstatSync(path.join(root, 'trust-gates.json'));
+    legacyTgExists = true;
+  } catch (err) {
+    if (err && err.code !== 'ENOENT' && err.code !== 'ENOTDIR') {
+      legacyTgExists = true;
+    }
+  }
+  if (legacyTgExists) {
     errors.push(`Legacy root trust-gates.json must not coexist with .trust-gates/config.json`);
   }
 
