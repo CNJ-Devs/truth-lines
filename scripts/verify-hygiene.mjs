@@ -108,6 +108,7 @@ const REQUIRED_SKILL_GITIGNORE_ENTRIES = Object.freeze(['*.local.*', 'prep/', 'r
 const REQUIRED_TRUST_GATES_GITIGNORE_ENTRIES = Object.freeze(['*.local.*', 'runtime/']);
 const ALLOWED_TRUST_GATES_CONFIG_KEYS = new Set(['$schema', 'version', 'ref', 'receiptPath', 'rulesFile', 'gates']);
 const ALLOWED_TRUST_GATES_GATE_KEYS = new Set(['id', 'command', 'budgetMs', 'allowSkipped']);
+const SAFE_GHA_SHELLS = new Set(['bash', 'sh', 'pwsh']);
 const TG_SCHEMA_URL_RE = /^[^\s\u0000-\u001f\u007f\u0085\u2028\u2029]+$/;
 const TG_RECEIPT_PATH_RE =
   /^[^\s\u0000-\u001f\u007f\u0085\u2028\u2029](?:[^\u0000-\u001f\u007f\u0085\u2028\u2029]*[^\s\u0000-\u001f\u007f\u0085\u2028\u2029])?$/;
@@ -1344,11 +1345,22 @@ export function verifyRepo(repoRoot) {
             verifyJob !== null &&
             verifyJob.if === undefined &&
             (verifyJob['continue-on-error'] === undefined || verifyJob['continue-on-error'] === false);
+          const wfRunDefaults = isPlainObject(wfObj.defaults?.run) ? wfObj.defaults.run : null;
+          const jobRunDefaults = verifyJob && isPlainObject(verifyJob.defaults?.run) ? verifyJob.defaults.run : null;
           const verifySteps = verifyJobBlocking && Array.isArray(verifyJob.steps) ? verifyJob.steps : [];
           let foundPinnedRunnerStep = false;
           for (const step of verifySteps) {
             if (!isPlainObject(step) || typeof step.run !== 'string') continue;
             if (step.if !== undefined || (step['continue-on-error'] !== undefined && step['continue-on-error'] !== false)) {
+              continue;
+            }
+            const effectiveShell =
+              step.shell !== undefined
+                ? step.shell
+                : jobRunDefaults && jobRunDefaults.shell !== undefined
+                  ? jobRunDefaults.shell
+                  : wfRunDefaults?.shell;
+            if (effectiveShell !== undefined && (typeof effectiveShell !== 'string' || !SAFE_GHA_SHELLS.has(effectiveShell))) {
               continue;
             }
             if (parsePinnedTrustGatesRunnerRef(step.run) === tg.ref) {

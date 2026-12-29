@@ -7,6 +7,8 @@ import path from 'node:path';
 import { after, before, describe, it, mock } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+import YAML from 'yaml';
+
 import checkRollback from '../.ofidd/scripts/rollback-check.mjs';
 import {
   deriveRepoKey,
@@ -1524,10 +1526,30 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
         }
         fs.writeFileSync(tgCfgPath, origTgCfgRaw, 'utf8');
 
-        // Runner invocation & pin parity in package.json & .github/workflows/verify.yml (missing, wrong bin, commented, drifted, unpinned)
+        // Runner invocation & pin parity in package.json & .github/workflows/verify.yml (structural YAML mutations; CRLF/name/case-independent)
+        // Lowercase owner/repo with matching case-sensitive ref must pass in both package.json and verify.yml
+        {
+          const lowerPkg = structuredClone(origPkg);
+          lowerPkg.scripts.verify = `npx --yes --package=github:cnj-devs/trust-gates#${origTgCfg.ref} -- trust-gates-run --repo .`;
+          fs.writeFileSync(pkgPath, `${JSON.stringify(lowerPkg, null, 2)}\n`, 'utf8');
+          const lowerWf = YAML.parse(origWfRaw);
+          const runnerStep = lowerWf.jobs.verify.steps.find(s => typeof s?.run === 'string' && /trust-gates-run/.test(s.run));
+          assert.ok(runnerStep, 'Expected trust-gates-run step in verify.yml');
+          runnerStep.run = `npx --yes --package=github:cnj-devs/trust-gates#${origTgCfg.ref} -- trust-gates-run --repo .`;
+          runnerStep.shell = 'bash';
+          fs.writeFileSync(wfPath, YAML.stringify(lowerWf), 'utf8');
+          assert.equal(verifyRepo(dir).ok, true, verifyRepo(dir).errors.join('; '));
+          fs.writeFileSync(pkgPath, origPkgRaw, 'utf8');
+          fs.writeFileSync(wfPath, origWfRaw, 'utf8');
+        }
+
         for (const [badVerify, expectedErr] of [
           [
             'npx --yes --package=github:CNJ-Devs/trust-gates#0000000000000000000000000000000000000000 -- trust-gates-run --repo .',
+            'package.json scripts.verify trust-gates ref',
+          ],
+          [
+            'npx --yes --package=github:cnj-devs/trust-gates#0000000000000000000000000000000000000000 -- trust-gates-run --repo .',
             'package.json scripts.verify trust-gates ref',
           ],
           [
@@ -1548,33 +1570,98 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
         }
         fs.writeFileSync(pkgPath, origPkgRaw, 'utf8');
 
-        for (const [badWf, expectedErr] of [
+        const parsedOrigWf = YAML.parse(origWfRaw);
+        const runnerStepIdx = parsedOrigWf.jobs.verify.steps.findIndex(
+          s => typeof s?.run === 'string' && /trust-gates-run/.test(s.run)
+        );
+        assert.ok(runnerStepIdx >= 0, 'Expected trust-gates-run step in verify.yml');
+        for (const [mutateWf, expectedErr] of [
           [
-            origWfRaw.replaceAll(origTgCfg.ref, '0000000000000000000000000000000000000000'),
+            wf => {
+              wf.jobs.verify.steps[runnerStepIdx].run =
+                'npx --yes --package=github:CNJ-Devs/trust-gates#0000000000000000000000000000000000000000 -- trust-gates-run --repo .';
+            },
             '.github/workflows/verify.yml trust-gates ref',
           ],
-          [origWfRaw.replaceAll(`#${origTgCfg.ref}`, ''), '.github/workflows/verify.yml trust-gates ref'],
           [
-            origWfRaw.replace('trust-gates-run', 'trust-gates-check'),
+            wf => {
+              wf.jobs.verify.steps[runnerStepIdx].run =
+                'npx --yes --package=github:CNJ-Devs/trust-gates -- trust-gates-run --repo .';
+            },
+            '.github/workflows/verify.yml trust-gates ref',
+          ],
+          [
+            wf => {
+              wf.jobs.verify.steps[runnerStepIdx].run =
+                `npx --yes --package=github:CNJ-Devs/trust-gates#${origTgCfg.ref} -- trust-gates-check --repo .`;
+            },
             '.github/workflows/verify.yml jobs.verify must include an unconditional pinned trust-gates-run',
           ],
           [
-            origWfRaw.replace(
-              `run: npx --yes --package=github:CNJ-Devs/trust-gates#${origTgCfg.ref} -- trust-gates-run --repo .`,
-              `# run: npx --yes --package=github:CNJ-Devs/trust-gates#${origTgCfg.ref} -- trust-gates-run --repo .\n        run: node scripts/verify-hygiene.mjs`
-            ),
+            wf => {
+              wf.jobs.verify.steps[runnerStepIdx].run = 'node scripts/verify-hygiene.mjs';
+            },
             '.github/workflows/verify.yml jobs.verify must include an unconditional pinned trust-gates-run',
           ],
           [
-            origWfRaw.replace(
-              '      - name: Run Trust Gates baseline\n',
-              '      - name: Run Trust Gates baseline\n        if: false\n'
-            ),
+            wf => {
+              wf.jobs.verify.steps[runnerStepIdx].if = 'false';
+            },
+            '.github/workflows/verify.yml jobs.verify must include an unconditional pinned trust-gates-run',
+          ],
+          [
+            wf => {
+              wf.jobs.verify.steps[runnerStepIdx]['continue-on-error'] = true;
+            },
+            '.github/workflows/verify.yml jobs.verify must include an unconditional pinned trust-gates-run',
+          ],
+          [
+            wf => {
+              wf.jobs.verify.if = 'false';
+            },
+            '.github/workflows/verify.yml jobs.verify must include an unconditional pinned trust-gates-run',
+          ],
+          [
+            wf => {
+              wf.jobs.verify['continue-on-error'] = true;
+            },
+            '.github/workflows/verify.yml jobs.verify must include an unconditional pinned trust-gates-run',
+          ],
+          [
+            wf => {
+              wf.jobs.verify.steps[runnerStepIdx].shell = 'bash -n {0}';
+            },
+            '.github/workflows/verify.yml jobs.verify must include an unconditional pinned trust-gates-run',
+          ],
+          [
+            wf => {
+              wf.jobs.verify.defaults = { run: { shell: 'bash -n {0}' } };
+            },
+            '.github/workflows/verify.yml jobs.verify must include an unconditional pinned trust-gates-run',
+          ],
+          [
+            wf => {
+              wf.defaults = { run: { shell: 'bash -n {0}' } };
+            },
             '.github/workflows/verify.yml jobs.verify must include an unconditional pinned trust-gates-run',
           ],
         ]) {
-          fs.writeFileSync(wfPath, badWf, 'utf8');
+          const wf = structuredClone(parsedOrigWf);
+          mutateWf(wf);
+          fs.writeFileSync(wfPath, YAML.stringify(wf), 'utf8');
           assert.ok(verifyRepo(dir).errors.some(e => e.includes(expectedErr)), `Expected ${expectedErr}`);
+        }
+        // Comment-only pinned command in YAML must not satisfy the runner check
+        {
+          const wfNoRunner = structuredClone(parsedOrigWf);
+          wfNoRunner.jobs.verify.steps[runnerStepIdx].run = 'node scripts/verify-hygiene.mjs';
+          const commentedWf = `${YAML.stringify(wfNoRunner)}# run: npx --yes --package=github:CNJ-Devs/trust-gates#${origTgCfg.ref} -- trust-gates-run --repo .\n`;
+          fs.writeFileSync(wfPath, commentedWf, 'utf8');
+          assert.ok(
+            verifyRepo(dir).errors.some(e =>
+              e.includes('.github/workflows/verify.yml jobs.verify must include an unconditional pinned trust-gates-run')
+            )
+          );
         }
         fs.writeFileSync(wfPath, origWfRaw, 'utf8');
 
