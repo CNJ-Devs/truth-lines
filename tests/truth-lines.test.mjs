@@ -1487,7 +1487,7 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
           [c => { c.extra = true; }, 'contains unknown key "extra"'],
           [c => { c.$schema = 'https://example.com/bad schema.json'; }, 'must conform to Trust Gates v2 config schema'],
           [c => { c.ref = 'main'; }, 'must conform to Trust Gates v2 config schema'],
-          [c => { c.ref = 'v1.0.0.lock'; }, 'must conform to Trust Gates v2 config schema'],
+          [c => { c.ref = 'v1.0.0-rc.lock'; }, 'must conform to Trust Gates v2 config schema'],
           [c => { delete c.ref; }, 'must conform to Trust Gates v2 config schema'],
           [c => { c.receiptPath = ''; }, 'must conform to Trust Gates v2 config schema'],
           [c => { c.receiptPath = ' .trust-gates/runtime/receipt.json'; }, 'must conform to Trust Gates v2 config schema'],
@@ -1502,6 +1502,7 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
           [c => { c.rulesFile = '.md'; }, 'must conform to Trust Gates v2 config schema'],
           [c => { c.gates = []; }, 'must declare at least one gate'],
           [c => { c.gates[0].extra = 1; }, 'contains malformed gate entry'],
+          [c => { c.gates[0][''] = 1; }, 'contains malformed gate entry'],
           [c => { c.gates[0].id = 'bad\0id'; }, 'contains malformed gate entry'],
           [c => { c.gates[0].budgetMs = 0; }, 'contains malformed gate entry'],
           [c => { c.gates[0].budgetMs = 1.5; }, 'contains malformed gate entry'],
@@ -1523,50 +1524,93 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
         }
         fs.writeFileSync(tgCfgPath, origTgCfgRaw, 'utf8');
 
-        // Pin parity in package.json & .github/workflows/verify.yml (drift and unpinned ref)
-        for (const badVerify of [
-          'npx --yes --package=github:CNJ-Devs/trust-gates#0000000000000000000000000000000000000000 -- trust-gates-run --repo .',
-          'npx --yes --package=github:CNJ-Devs/trust-gates -- trust-gates-run --repo .',
+        // Runner invocation & pin parity in package.json & .github/workflows/verify.yml (missing, wrong bin, commented, drifted, unpinned)
+        for (const [badVerify, expectedErr] of [
+          [
+            'npx --yes --package=github:CNJ-Devs/trust-gates#0000000000000000000000000000000000000000 -- trust-gates-run --repo .',
+            'package.json scripts.verify trust-gates ref',
+          ],
+          [
+            'npx --yes --package=github:CNJ-Devs/trust-gates -- trust-gates-run --repo .',
+            'package.json scripts.verify trust-gates ref',
+          ],
+          [
+            `npx --yes --package=github:CNJ-Devs/trust-gates#${origTgCfg.ref} -- trust-gates-check --repo .`,
+            'package.json scripts.verify must invoke pinned trust-gates-run',
+          ],
+          [undefined, 'package.json scripts.verify must invoke pinned trust-gates-run'],
         ]) {
           const p = structuredClone(origPkg);
-          p.scripts.verify = badVerify;
+          if (badVerify === undefined) delete p.scripts.verify;
+          else p.scripts.verify = badVerify;
           fs.writeFileSync(pkgPath, `${JSON.stringify(p, null, 2)}\n`, 'utf8');
-          assert.ok(verifyRepo(dir).errors.some(e => e.includes('package.json scripts.verify trust-gates ref')));
+          assert.ok(verifyRepo(dir).errors.some(e => e.includes(expectedErr)), `Expected ${expectedErr} for scripts.verify=${badVerify}`);
         }
         fs.writeFileSync(pkgPath, origPkgRaw, 'utf8');
 
-        fs.writeFileSync(
-          wfPath,
-          origWfRaw.replaceAll(origTgCfg.ref, '0000000000000000000000000000000000000000'),
-          'utf8'
-        );
-        assert.ok(verifyRepo(dir).errors.some(e => e.includes('.github/workflows/verify.yml trust-gates ref')));
-        fs.writeFileSync(wfPath, origWfRaw.replaceAll(`#${origTgCfg.ref}`, ''), 'utf8');
-        assert.ok(verifyRepo(dir).errors.some(e => e.includes('.github/workflows/verify.yml trust-gates ref')));
+        for (const [badWf, expectedErr] of [
+          [
+            origWfRaw.replaceAll(origTgCfg.ref, '0000000000000000000000000000000000000000'),
+            '.github/workflows/verify.yml trust-gates ref',
+          ],
+          [origWfRaw.replaceAll(`#${origTgCfg.ref}`, ''), '.github/workflows/verify.yml trust-gates ref'],
+          [
+            origWfRaw.replace('trust-gates-run', 'trust-gates-check'),
+            '.github/workflows/verify.yml jobs.verify must include an unconditional pinned trust-gates-run',
+          ],
+          [
+            origWfRaw.replace(
+              `run: npx --yes --package=github:CNJ-Devs/trust-gates#${origTgCfg.ref} -- trust-gates-run --repo .`,
+              `# run: npx --yes --package=github:CNJ-Devs/trust-gates#${origTgCfg.ref} -- trust-gates-run --repo .\n        run: node scripts/verify-hygiene.mjs`
+            ),
+            '.github/workflows/verify.yml jobs.verify must include an unconditional pinned trust-gates-run',
+          ],
+          [
+            origWfRaw.replace(
+              '      - name: Run Trust Gates baseline\n',
+              '      - name: Run Trust Gates baseline\n        if: false\n'
+            ),
+            '.github/workflows/verify.yml jobs.verify must include an unconditional pinned trust-gates-run',
+          ],
+        ]) {
+          fs.writeFileSync(wfPath, badWf, 'utf8');
+          assert.ok(verifyRepo(dir).errors.some(e => e.includes(expectedErr)), `Expected ${expectedErr}`);
+        }
         fs.writeFileSync(wfPath, origWfRaw, 'utf8');
 
         // Legacy dual-config guard: regular file AND dangling symlink must fail closed
         fs.writeFileSync(legacyTgPath, '{"version":1}\n', 'utf8');
         assert.ok(verifyRepo(dir).errors.some(e => e.includes('Legacy root trust-gates.json must not coexist')));
         fs.unlinkSync(legacyTgPath);
-        fs.symlinkSync('nonexistent-legacy-target.json', legacyTgPath);
-        assert.ok(verifyRepo(dir).errors.some(e => e.includes('Legacy root trust-gates.json must not coexist')));
-        fs.unlinkSync(legacyTgPath);
+        if (process.platform !== 'win32') {
+          fs.symlinkSync('nonexistent-legacy-target.json', legacyTgPath);
+          assert.ok(verifyRepo(dir).errors.some(e => e.includes('Legacy root trust-gates.json must not coexist')));
+          fs.unlinkSync(legacyTgPath);
+        }
 
-        // .trust-gates/.gitignore existence, non-symlink regularity, required entries, negation, effective ignore, and overbroad wildcard
+        // .trust-gates/.gitignore existence, non-symlink regularity, required entries, weakening negations, whitespace parity, effective ignore, and overbroad wildcard
         fs.unlinkSync(tgGiPath);
         const rMissingTgGi = verifyRepo(dir);
         assert.ok(rMissingTgGi.errors.some(e => e.includes('Missing or unsafe required file: .trust-gates/.gitignore')));
         assert.ok(rMissingTgGi.errors.some(e => e.includes('.trust-gates/.gitignore must effectively ignore')));
 
-        fs.symlinkSync('../.gitignore', tgGiPath);
-        assert.ok(verifyRepo(dir).errors.some(e => e.includes('Missing or unsafe required file: .trust-gates/.gitignore')));
-        fs.unlinkSync(tgGiPath);
+        if (process.platform !== 'win32') {
+          fs.symlinkSync('../.gitignore', tgGiPath);
+          assert.ok(verifyRepo(dir).errors.some(e => e.includes('Missing or unsafe required file: .trust-gates/.gitignore')));
+          fs.unlinkSync(tgGiPath);
+        }
+
+        // Non-weakening negation (!config.json) matches upstream runner and must remain valid
+        fs.writeFileSync(tgGiPath, '*.local.*\nruntime/\n!config.json\n', 'utf8');
+        assert.equal(verifyRepo(dir).ok, true, verifyRepo(dir).errors.join('; '));
 
         for (const [badTgGi, expectedErr] of [
-          ['*.local.*\n', 'missing or negated required entries'],
-          ['runtime/\n', 'missing or negated required entries'],
-          ['*.local.*\nruntime/\n!runtime/\n', 'missing or negated required entries'],
+          ['*.local.*\n', 'missing or weakening negated entries'],
+          ['runtime/\n', 'missing or weakening negated entries'],
+          ['*.local.*\nruntime/ \n', 'missing or weakening negated entries'],
+          ['*.local.*\nruntime/\n!runtime/\n', 'missing or weakening negated entries'],
+          ['*.local.*\nruntime/\n !runtime/\n', 'missing or weakening negated entries'],
+          ['*.local.*\nruntime/\n!*.local.*\n', 'missing or weakening negated entries'],
           ['\uFEFF*.local.*\nruntime/\n', 'UTF-8 BOM'],
           ['*.local.*\nruntime/\n*\n', 'must not ignore tracked .trust-gates/'],
         ]) {

@@ -114,8 +114,30 @@ const TG_RECEIPT_PATH_RE =
 const TG_REPO_REL_PATH_RE =
   /^[^/\\\s\u0000-\u001f\u007f\u0085\u2028\u2029](?:[^\\\u0000-\u001f\u007f\u0085\u2028\u2029]*[^/\\\s\u0000-\u001f\u007f\u0085\u2028\u2029])?$/;
 const TG_NON_EMPTY_NO_NUL_RE = /^[^\u0000]*[^\s\u0000][^\u0000]*$/;
-const TG_RAW_SCHEMA_REF_RE = /^https:\/\/raw\.githubusercontent\.com\/CNJ-Devs\/trust-gates\/(.+?)\/skills\/trust-gates\//;
-const TG_GITHUB_PKG_REF_RE = /github:CNJ-Devs\/trust-gates(?:#([^\s'"`]*))?(?=$|[\s'"`])/g;
+const TG_RAW_SCHEMA_REF_RE =
+  /^https:\/\/raw\.githubusercontent\.com\/[Cc][Nn][Jj]-[Dd][Ee][Vv][Ss]\/[Tt][Rr][Uu][Ss][Tt]-[Gg][Aa][Tt][Ee][Ss]\/(.+?)\/skills\/trust-gates\//;
+const TG_GITHUB_PKG_REF_RE =
+  /github:[Cc][Nn][Jj]-[Dd][Ee][Vv][Ss]\/[Tt][Rr][Uu][Ss][Tt]-[Gg][Aa][Tt][Ee][Ss](?:#([^\s'"`]*))?(?=$|[\s'"`])/g;
+function parsePinnedTrustGatesRunnerRef(cmd) {
+  if (typeof cmd !== 'string') return null;
+  const m = cmd
+    .trim()
+    .match(
+      /^npx[ \t]+--yes[ \t]+--package=github:([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)(?:#([^\s'"`]*))?[ \t]+--[ \t]+trust-gates-run[ \t]+--repo[ \t]+\.$/
+    );
+  if (!m || m[1].toLowerCase() !== 'cnj-devs/trust-gates') return null;
+  return m[2] ?? '';
+}
+function isWeakeningTgGitignoreNegation(line) {
+  if (!line.startsWith('!')) return false;
+  const rawBody = line.slice(1);
+  const body = rawBody.replace(/\\(.)/g, '$1').replace(/^\/+/, '').replace(/\/+$/, '').toLowerCase();
+  if (!body) return false;
+  if (/[*?[]/.test(rawBody) || /[*?[]/.test(body)) return true;
+  if (body === 'runtime' || body.startsWith('runtime/') || /(?:^|\/)runtime(?:\/|$)/.test(body)) return true;
+  if (body.includes('.local.')) return true;
+  return false;
+}
 const SKILL_WIDE_FORBIDDEN_RE =
   /\b(iplex|ipscout|ipvise|upfledge|AskUserQuestion|request_user_input_async|clock\.sleep|CLAUDE\.md)\b/i;
 // Catch macOS (/Users/<name>), Linux (/home/<name>), and Windows (C:\Users\<name>) home paths
@@ -1267,12 +1289,12 @@ export function verifyRepo(repoRoot) {
           errors.push(`.trust-gates/config.json contains malformed gate entry`);
           continue;
         }
-        const unknownGateKey = Object.keys(g).find(k => !ALLOWED_TRUST_GATES_GATE_KEYS.has(k));
+        const hasUnknownGateKey = Object.keys(g).some(k => !ALLOWED_TRUST_GATES_GATE_KEYS.has(k));
         const validId = typeof g.id === 'string' && TG_NON_EMPTY_NO_NUL_RE.test(g.id);
         const validCmd = typeof g.command === 'string' && TG_NON_EMPTY_NO_NUL_RE.test(g.command);
         const validBudget = g.budgetMs === undefined || (Number.isInteger(g.budgetMs) && g.budgetMs >= 1);
         const validAllowSkipped = g.allowSkipped === undefined || typeof g.allowSkipped === 'boolean';
-        if (unknownGateKey || !validId || !validCmd || !validBudget || !validAllowSkipped) {
+        if (hasUnknownGateKey || !validId || !validCmd || !validBudget || !validAllowSkipped) {
           errors.push(`.trust-gates/config.json contains malformed gate entry`);
           continue;
         }
@@ -1289,22 +1311,67 @@ export function verifyRepo(repoRoot) {
           errors.push(`.trust-gates/config.json $schema ref (${schemaRefMatch[1]}) != ref (${tg.ref})`);
         }
       }
-      const verifyScript = isPlainObject(pkg?.scripts) && typeof pkg.scripts.verify === 'string' ? pkg.scripts.verify : '';
-      for (const m of verifyScript.matchAll(TG_GITHUB_PKG_REF_RE)) {
-        if (m[1] !== tg.ref) {
+      if (pkg) {
+        const verifyScript = isPlainObject(pkg.scripts) && typeof pkg.scripts.verify === 'string' ? pkg.scripts.verify : '';
+        const pkgRunnerRef = parsePinnedTrustGatesRunnerRef(verifyScript);
+        if (pkgRunnerRef === null) {
+          errors.push(`package.json scripts.verify must invoke pinned trust-gates-run (--repo .)`);
+        } else if (pkgRunnerRef !== tg.ref) {
           errors.push(
-            `package.json scripts.verify trust-gates ref (${m[1] || '<unpinned>'}) != .trust-gates/config.json ref (${tg.ref})`
+            `package.json scripts.verify trust-gates ref (${pkgRunnerRef || '<unpinned>'}) != .trust-gates/config.json ref (${tg.ref})`
           );
         }
       }
       const verifyWorkflowAbs = path.join(root, '.github/workflows/verify.yml');
-      if (isContainedRegularFile(root, verifyWorkflowAbs)) {
+      if (!isContainedRegularFile(root, verifyWorkflowAbs)) {
+        errors.push(`Missing or unsafe required workflow: .github/workflows/verify.yml`);
+      } else {
         const wfRaw = fs.readFileSync(verifyWorkflowAbs, 'utf8');
-        for (const m of wfRaw.matchAll(TG_GITHUB_PKG_REF_RE)) {
-          if (m[1] !== tg.ref) {
-            errors.push(
-              `.github/workflows/verify.yml trust-gates ref (${m[1] || '<unpinned>'}) != .trust-gates/config.json ref (${tg.ref})`
-            );
+        const wfDoc = YAML.parseDocument(wfRaw, { strict: true, uniqueKeys: true });
+        let wfObj = null;
+        if (wfDoc.errors.length === 0) {
+          try {
+            wfObj = wfDoc.toJS();
+          } catch {
+            wfObj = null;
+          }
+        }
+        if (wfDoc.errors.length > 0 || !isPlainObject(wfObj) || !isPlainObject(wfObj.jobs)) {
+          errors.push(`.github/workflows/verify.yml must be a valid YAML workflow`);
+        } else {
+          const verifyJob = isPlainObject(wfObj.jobs.verify) ? wfObj.jobs.verify : null;
+          const verifyJobBlocking =
+            verifyJob !== null &&
+            verifyJob.if === undefined &&
+            (verifyJob['continue-on-error'] === undefined || verifyJob['continue-on-error'] === false);
+          const verifySteps = verifyJobBlocking && Array.isArray(verifyJob.steps) ? verifyJob.steps : [];
+          let foundPinnedRunnerStep = false;
+          for (const step of verifySteps) {
+            if (!isPlainObject(step) || typeof step.run !== 'string') continue;
+            if (step.if !== undefined || (step['continue-on-error'] !== undefined && step['continue-on-error'] !== false)) {
+              continue;
+            }
+            if (parsePinnedTrustGatesRunnerRef(step.run) === tg.ref) {
+              foundPinnedRunnerStep = true;
+            }
+          }
+          let reportedWfDrift = false;
+          for (const job of Object.values(wfObj.jobs)) {
+            if (!isPlainObject(job) || !Array.isArray(job.steps)) continue;
+            for (const step of job.steps) {
+              if (!isPlainObject(step) || typeof step.run !== 'string') continue;
+              for (const m of step.run.matchAll(TG_GITHUB_PKG_REF_RE)) {
+                if (m[1] !== tg.ref) {
+                  reportedWfDrift = true;
+                  errors.push(
+                    `.github/workflows/verify.yml trust-gates ref (${m[1] || '<unpinned>'}) != .trust-gates/config.json ref (${tg.ref})`
+                  );
+                }
+              }
+            }
+          }
+          if (!foundPinnedRunnerStep && !reportedWfDrift) {
+            errors.push(`.github/workflows/verify.yml jobs.verify must include an unconditional pinned trust-gates-run (--repo .) step`);
           }
         }
       }
@@ -1321,14 +1388,14 @@ export function verifyRepo(repoRoot) {
     checkPrivacyLeaks('.trust-gates/.gitignore', tgGiRaw, errors);
     const tgGiLines = tgGiRaw
       .replace(/^\uFEFF/, '')
-      .split('\n')
-      .map(stripTrailingUnescapedSpaces)
-      .filter(l => l.length > 0 && !l.startsWith('#'));
-    const missingTgGi = REQUIRED_TRUST_GATES_GITIGNORE_ENTRIES.filter(req => !tgGiLines.includes(req));
-    const negatedTgGi = tgGiLines.filter(l => l.startsWith('!'));
+      .split(/\r?\n/)
+      .map(l => l.replace(/\r$/, ''));
+    const nonCommentTgGi = tgGiLines.filter(l => l.trim() && !l.trimStart().startsWith('#'));
+    const missingTgGi = REQUIRED_TRUST_GATES_GITIGNORE_ENTRIES.filter(req => !nonCommentTgGi.includes(req));
+    const negatedTgGi = nonCommentTgGi.map(l => l.trim()).filter(isWeakeningTgGitignoreNegation);
     if (missingTgGi.length > 0 || negatedTgGi.length > 0) {
       errors.push(
-        `.trust-gates/.gitignore: missing or negated required entries (${[...missingTgGi, ...negatedTgGi].join(', ')})`
+        `.trust-gates/.gitignore: missing or weakening negated entries (${[...missingTgGi, ...negatedTgGi].join(', ')})`
       );
     }
   }
