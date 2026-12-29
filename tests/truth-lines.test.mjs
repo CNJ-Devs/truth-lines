@@ -1530,12 +1530,12 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
         // Lowercase owner/repo with matching case-sensitive ref + shell override precedence (safe higher-precedence shell overrides unsafe lower default)
         {
           const lowerPkg = structuredClone(origPkg);
-          lowerPkg.scripts.verify = `npx --yes --package=github:cnj-devs/trust-gates#${origTgCfg.ref} -- trust-gates-run --repo .`;
+          lowerPkg.scripts.verify = `npx --yes --package=https://github.com/cnj-devs/trust-gates/archive/${origTgCfg.ref}.tar.gz -- trust-gates-run --repo .`;
           fs.writeFileSync(pkgPath, `${JSON.stringify(lowerPkg, null, 2)}\n`, 'utf8');
           const lowerWf = YAML.parse(origWfRaw);
           const runnerStep = lowerWf.jobs.verify.steps.find(s => typeof s?.run === 'string' && /trust-gates-run/.test(s.run));
           assert.ok(runnerStep, 'Expected trust-gates-run step in verify.yml');
-          runnerStep.run = `npx --yes --package=github:cnj-devs/trust-gates#${origTgCfg.ref} -- trust-gates-run --repo .`;
+          runnerStep.run = `npx --yes --package=https://github.com/cnj-devs/trust-gates/archive/${origTgCfg.ref}.tar.gz -- trust-gates-run --repo .`;
           // Step shell overrides unsafe job & workflow defaults
           lowerWf.defaults = { run: { shell: 'bash -n {0}' } };
           lowerWf.jobs.verify.defaults = { run: { shell: 'bash -n {0}' } };
@@ -1553,19 +1553,19 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
 
         for (const [badVerify, expectedErr] of [
           [
-            'npx --yes --package=github:CNJ-Devs/trust-gates#0000000000000000000000000000000000000000 -- trust-gates-run --repo .',
+            'npx --yes --package=https://github.com/CNJ-Devs/trust-gates/archive/0000000000000000000000000000000000000000.tar.gz -- trust-gates-run --repo .',
             'package.json scripts.verify trust-gates ref',
           ],
           [
-            'npx --yes --package=github:cnj-devs/trust-gates#0000000000000000000000000000000000000000 -- trust-gates-run --repo .',
+            'npx --yes --package=https://github.com/cnj-devs/trust-gates/archive/0000000000000000000000000000000000000000.tar.gz -- trust-gates-run --repo .',
             'package.json scripts.verify trust-gates ref',
           ],
           [
-            'npx --yes --package=github:CNJ-Devs/trust-gates -- trust-gates-run --repo .',
-            'package.json scripts.verify trust-gates ref',
+            `npx --yes --package=github:CNJ-Devs/trust-gates#${origTgCfg.ref} -- trust-gates-run --repo .`,
+            'package.json scripts.verify must invoke pinned trust-gates-run',
           ],
           [
-            `npx --yes --package=github:CNJ-Devs/trust-gates#${origTgCfg.ref} -- trust-gates-check --repo .`,
+            `npx --yes --package=https://github.com/CNJ-Devs/trust-gates/archive/${origTgCfg.ref}.tar.gz -- trust-gates-check --repo .`,
             'package.json scripts.verify must invoke pinned trust-gates-run',
           ],
           [undefined, 'package.json scripts.verify must invoke pinned trust-gates-run'],
@@ -1587,21 +1587,28 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
           [
             wf => {
               wf.jobs.verify.steps[runnerStepIdx].run =
-                'npx --yes --package=github:CNJ-Devs/trust-gates#0000000000000000000000000000000000000000 -- trust-gates-run --repo .';
+                'npx --yes --package=https://github.com/CNJ-Devs/trust-gates/archive/0000000000000000000000000000000000000000.tar.gz -- trust-gates-run --repo .';
             },
             '.github/workflows/verify.yml trust-gates ref',
           ],
           [
             wf => {
               wf.jobs.verify.steps[runnerStepIdx].run =
-                'npx --yes --package=github:CNJ-Devs/trust-gates -- trust-gates-run --repo .';
+                'npx --yes --package=https://github.com/CNJ-Devs/trust-gates/archive/.tar.gz -- trust-gates-run --repo .';
             },
             '.github/workflows/verify.yml trust-gates ref',
           ],
           [
             wf => {
               wf.jobs.verify.steps[runnerStepIdx].run =
-                `npx --yes --package=github:CNJ-Devs/trust-gates#${origTgCfg.ref} -- trust-gates-check --repo .`;
+                `npx --yes --package=github:CNJ-Devs/trust-gates#${origTgCfg.ref} -- trust-gates-run --repo .`;
+            },
+            '.github/workflows/verify.yml jobs.verify must include an unconditional pinned trust-gates-run',
+          ],
+          [
+            wf => {
+              wf.jobs.verify.steps[runnerStepIdx].run =
+                `npx --yes --package=https://github.com/CNJ-Devs/trust-gates/archive/${origTgCfg.ref}.tar.gz -- trust-gates-check --repo .`;
             },
             '.github/workflows/verify.yml jobs.verify must include an unconditional pinned trust-gates-run',
           ],
@@ -1666,7 +1673,7 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
         {
           const wfNoRunner = structuredClone(parsedOrigWf);
           wfNoRunner.jobs.verify.steps[runnerStepIdx].run = 'node scripts/verify-hygiene.mjs';
-          const commentedWf = `${YAML.stringify(wfNoRunner)}# run: npx --yes --package=github:CNJ-Devs/trust-gates#${origTgCfg.ref} -- trust-gates-run --repo .\n`;
+          const commentedWf = `${YAML.stringify(wfNoRunner)}# run: npx --yes --package=https://github.com/CNJ-Devs/trust-gates/archive/${origTgCfg.ref}.tar.gz -- trust-gates-run --repo .\n`;
           fs.writeFileSync(wfPath, commentedWf, 'utf8');
           assert.ok(
             verifyRepo(dir).errors.some(e =>

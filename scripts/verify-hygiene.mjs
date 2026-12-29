@@ -117,17 +117,17 @@ const TG_REPO_REL_PATH_RE =
 const TG_NON_EMPTY_NO_NUL_RE = /^[^\u0000]*[^\s\u0000][^\u0000]*$/;
 const TG_RAW_SCHEMA_REF_RE =
   /^https:\/\/raw\.githubusercontent\.com\/[Cc][Nn][Jj]-[Dd][Ee][Vv][Ss]\/[Tt][Rr][Uu][Ss][Tt]-[Gg][Aa][Tt][Ee][Ss]\/(.+?)\/skills\/trust-gates\//;
-const TG_GITHUB_PKG_REF_RE =
-  /github:[Cc][Nn][Jj]-[Dd][Ee][Vv][Ss]\/[Tt][Rr][Uu][Ss][Tt]-[Gg][Aa][Tt][Ee][Ss](?:#([^\s'"`]*))?(?=$|[\s'"`])/g;
+const TG_ARCHIVE_PKG_REF_RE =
+  /https:\/\/github\.com\/[Cc][Nn][Jj]-[Dd][Ee][Vv][Ss]\/[Tt][Rr][Uu][Ss][Tt]-[Gg][Aa][Tt][Ee][Ss]\/archive\/([^\s'"`]*?)(?:\.tar\.gz)?(?=$|[\s'"`])/g;
 function parsePinnedTrustGatesRunnerRef(cmd) {
   if (typeof cmd !== 'string') return null;
   const m = cmd
     .trim()
     .match(
-      /^npx[ \t]+--yes[ \t]+--package=github:([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)(?:#([^\s'"`]*))?[ \t]+--[ \t]+trust-gates-run[ \t]+--repo[ \t]+\.$/
+      /^npx[ \t]+--yes[ \t]+--package=https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/archive\/([^\s'"`]+)\.tar\.gz[ \t]+--[ \t]+trust-gates-run[ \t]+--repo[ \t]+\.$/
     );
   if (!m || m[1].toLowerCase() !== 'cnj-devs/trust-gates') return null;
-  return m[2] ?? '';
+  return m[2];
 }
 function isWeakeningTgGitignoreNegation(line) {
   if (!line.startsWith('!')) return false;
@@ -1372,7 +1372,7 @@ export function verifyRepo(repoRoot) {
             if (!isPlainObject(job) || !Array.isArray(job.steps)) continue;
             for (const step of job.steps) {
               if (!isPlainObject(step) || typeof step.run !== 'string') continue;
-              for (const m of step.run.matchAll(TG_GITHUB_PKG_REF_RE)) {
+              for (const m of step.run.matchAll(TG_ARCHIVE_PKG_REF_RE)) {
                 if (m[1] !== tg.ref) {
                   reportedWfDrift = true;
                   errors.push(

@@ -8,7 +8,7 @@
   "scripts": {
     "verify:hygiene": "node scripts/verify-hygiene.mjs",
     "test": "node --test tests/truth-lines.test.mjs",
-    "verify": "npx --yes --package=github:CNJ-Devs/trust-gates#63782576ab60543d79f973da657bf03270129ac4 -- trust-gates-run --repo ."
+    "verify": "npx --yes --package=https://github.com/CNJ-Devs/trust-gates/archive/63782576ab60543d79f973da657bf03270129ac4.tar.gz -- trust-gates-run --repo ."
   },
   "devDependencies": {
     "acorn": "^8.19.2",
