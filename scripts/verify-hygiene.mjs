@@ -117,10 +117,6 @@ const TG_REPO_REL_PATH_RE =
 const TG_NON_EMPTY_NO_NUL_RE = /^[^\u0000]*[^\s\u0000][^\u0000]*$/;
 const TG_RAW_SCHEMA_REF_RE =
   /^https:\/\/raw\.githubusercontent\.com\/[Cc][Nn][Jj]-[Dd][Ee][Vv][Ss]\/[Tt][Rr][Uu][Ss][Tt]-[Gg][Aa][Tt][Ee][Ss]\/(.+?)\/skills\/trust-gates\//;
-const TG_ARCHIVE_PKG_REF_RE =
-  /https:\/\/github\.com\/[Cc][Nn][Jj]-[Dd][Ee][Vv][Ss]\/[Tt][Rr][Uu][Ss][Tt]-[Gg][Aa][Tt][Ee][Ss]\/archive\/([^\s'"`]*?)(?:\.tar\.gz)?(?=$|[\s'"`])/g;
-const TG_LEGACY_GITHUB_PKG_RE =
-  /github:[Cc][Nn][Jj]-[Dd][Ee][Vv][Ss]\/[Tt][Rr][Uu][Ss][Tt]-[Gg][Aa][Tt][Ee][Ss](?:#[^\s'"`]*)?(?=$|[\s'"`])/;
 function parsePinnedTrustGatesRunnerRef(cmd) {
   if (typeof cmd !== 'string') return null;
   const m = cmd
@@ -1371,20 +1367,16 @@ export function verifyRepo(repoRoot) {
           for (const job of Object.values(wfObj.jobs)) {
             if (!isPlainObject(job) || !Array.isArray(job.steps)) continue;
             for (const step of job.steps) {
-              if (!isPlainObject(step) || typeof step.run !== 'string') continue;
-              for (const m of step.run.matchAll(TG_ARCHIVE_PKG_REF_RE)) {
-                if (m[1] !== tg.ref) {
-                  reportedWfDrift = true;
-                  errors.push(
-                    `.github/workflows/verify.yml trust-gates ref (${m[1] || '<unpinned>'}) != .trust-gates/config.json ref (${tg.ref})`
-                  );
-                }
-              }
-              if (TG_LEGACY_GITHUB_PKG_RE.test(step.run)) {
+              if (!isPlainObject(step) || typeof step.run !== 'string' || !/trust-gates/i.test(step.run)) continue;
+              const stepRef = parsePinnedTrustGatesRunnerRef(step.run);
+              if (stepRef === null) {
                 reportedWfDrift = true;
                 errors.push(
-                  `.github/workflows/verify.yml must use immutable GitHub archive tarball URL instead of github: specifier for trust-gates`
+                  `.github/workflows/verify.yml step referencing trust-gates must use canonical pinned archive tarball trust-gates-run (--repo .)`
                 );
+              } else if (stepRef !== tg.ref) {
+                reportedWfDrift = true;
+                errors.push(`.github/workflows/verify.yml trust-gates ref (${stepRef}) != .trust-gates/config.json ref (${tg.ref})`);
               }
             }
           }

@@ -1604,14 +1604,14 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
               wf.jobs.verify.steps[runnerStepIdx].run =
                 'npx --yes --package=https://github.com/CNJ-Devs/trust-gates/archive/.tar.gz -- trust-gates-run --repo .';
             },
-            '.github/workflows/verify.yml trust-gates ref',
+            'must use canonical pinned archive tarball trust-gates-run',
           ],
           [
             wf => {
               wf.jobs.verify.steps[runnerStepIdx].run =
                 `npx --yes --package=github:CNJ-Devs/trust-gates#${origTgCfg.ref} -- trust-gates-run --repo .`;
             },
-            'must use immutable GitHub archive tarball URL instead of github: specifier',
+            'must use canonical pinned archive tarball trust-gates-run',
           ],
           [
             wf => {
@@ -1620,7 +1620,16 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
                 run: 'npx --yes --package=github:CNJ-Devs/trust-gates#v0.1.0 -- trust-gates-run --repo .',
               });
             },
-            'must use immutable GitHub archive tarball URL instead of github: specifier',
+            'must use canonical pinned archive tarball trust-gates-run',
+          ],
+          [
+            wf => {
+              wf.jobs.verify.steps.push({
+                name: 'Extra legacy .git step',
+                run: 'npx --yes --package=github:CNJ-Devs/trust-gates.git#main -- trust-gates-run --repo .',
+              });
+            },
+            'must use canonical pinned archive tarball trust-gates-run',
           ],
           [
             wf => {
@@ -1628,19 +1637,19 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
                 'runs-on': 'ubuntu-latest',
                 steps: [
                   {
-                    run: `npx --yes --package=github:CNJ-Devs/trust-gates#${origTgCfg.ref} -- trust-gates-run --repo .`,
+                    run: 'npx --yes --package=github:CNJ-Devs/trust-gates.git#main -- trust-gates-run --repo .',
                   },
                 ],
               };
             },
-            'must use immutable GitHub archive tarball URL instead of github: specifier',
+            'must use canonical pinned archive tarball trust-gates-run',
           ],
           [
             wf => {
               wf.jobs.verify.steps[runnerStepIdx].run =
                 `npx --yes --package=https://github.com/CNJ-Devs/trust-gates/archive/${origTgCfg.ref}.tar.gz -- trust-gates-check --repo .`;
             },
-            '.github/workflows/verify.yml jobs.verify must include an unconditional pinned trust-gates-run',
+            'must use canonical pinned archive tarball trust-gates-run',
           ],
           [
             wf => {
