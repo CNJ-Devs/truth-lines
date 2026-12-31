@@ -271,8 +271,9 @@ function makeSlug(text, maxLen = 40, fallback = 'repo') {
 
 export function normalizeRepoId(rawUrl) {
   if (typeof rawUrl !== 'string') return null;
+  if (CONTROL_CHAR_RE.test(rawUrl)) return null;
   const trimmed = rawUrl.trim();
-  if (!trimmed || CONTROL_CHAR_RE.test(trimmed)) return null;
+  if (!trimmed) return null;
 
   if (trimmed.startsWith('local:')) {
     const localBody = trimmed.slice('local:'.length);
@@ -337,10 +338,10 @@ export function normalizeRepoId(rawUrl) {
         const cleaned = trimmed.replace(/\/+$/g, '').replace(/\.git$/i, '');
         if (/\.git$/i.test(cleaned)) return null;
         const parts = cleaned.split('/').map(s => s.toLowerCase());
-        if (parts.length < 2 || parts.some(s => !s || s === '.' || s === '..' || !/^[a-z0-9._+-]+$/.test(s))) {
+        if (parts.length < 3 || parts.some(s => !s || s === '.' || s === '..' || !/^[a-z0-9._+-]+$/.test(s))) {
           return null;
         }
-        if (!/^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/.test(parts[0])) return null;
+        if (parts[0] === 'local' || !/^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/.test(parts[0])) return null;
         return parts.join('/');
       } else {
         return null;
@@ -353,6 +354,9 @@ export function normalizeRepoId(rawUrl) {
   const segments = cleanedPath.split('/').map(s => s.toLowerCase());
   if (
     !hostPart ||
+    hostPart === 'local' ||
+    hostPart.startsWith('local:') ||
+    /^[a-z]:/.test(hostPart) ||
     !/^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?(?::[0-9]+)?$/.test(hostPart) ||
     segments.length < 2 ||
     segments.some(s => !s || s === '.' || s === '..' || !/^[a-z0-9._+-]+$/.test(s))
@@ -862,7 +866,7 @@ function makeNonGitIdentity(realRoot, { gitError = null, gitBlocked = false } = 
 
 export function detectRepoIdentity(
   realRoot,
-  { remoteName = undefined, externalDir = undefined, env = process.env, homeDir = os.homedir() } = {}
+  { remoteName = undefined, externalDir = undefined, skipExternalProbe = false, env = process.env, homeDir = os.homedir() } = {}
 ) {
   const revRes = gitExecRaw(
     realRoot,
@@ -1144,7 +1148,7 @@ export function detectRepoIdentity(
         : remotesMap.has('origin')
           ? 'origin'
           : validRemoteNames[0];
-      if (externalDir !== undefined) {
+      if (externalDir !== undefined || skipExternalProbe) {
         selectedRemote = defaultRemote;
         repoId = remotesMap.get(defaultRemote).repoId;
         remoteAmbiguous = true;
@@ -2585,9 +2589,13 @@ export function resolveState({
   }
   const realRepoDir = fs.realpathSync.native(absRepo);
 
+  const explicitExternal = Boolean(external || rawExtDir !== undefined);
+  const skipExternalProbes = Boolean(inRepo && !explicitExternal);
+
   const identity = detectRepoIdentity(realRepoDir, {
     remoteName: remote,
     externalDir: rawExtDir,
+    skipExternalProbe: skipExternalProbes,
     env,
     homeDir,
   });
@@ -2602,15 +2610,24 @@ export function resolveState({
     homeDir,
   });
 
-  const explicitExternal = Boolean(external || rawExtDir !== undefined);
-  const extProbe = probeExternalBindingDir(extPaths.externalDir);
-  const extBindingPresent = extProbe.present;
-  const hasMultipleExistingExternalBindings = Boolean(
-    identity.remoteAmbiguous && Array.isArray(identity.ambiguousBoundRepoIds) && identity.ambiguousBoundRepoIds.length > 1
-  );
-  const needExtSafety = Boolean(
-    explicitExternal || extBindingPresent || hasMultipleExistingExternalBindings || extProbe.sandboxBlocked || identity.probeSandboxBlocked
-  );
+  const extProbe = skipExternalProbes
+    ? { present: false, sandboxBlocked: false, unsafe: false, error: null }
+    : probeExternalBindingDir(extPaths.externalDir);
+  const extBindingPresent = skipExternalProbes ? false : extProbe.present;
+  const hasMultipleExistingExternalBindings = skipExternalProbes
+    ? false
+    : Boolean(
+        identity.remoteAmbiguous && Array.isArray(identity.ambiguousBoundRepoIds) && identity.ambiguousBoundRepoIds.length > 1
+      );
+  const needExtSafety =
+    !skipExternalProbes &&
+    Boolean(
+      explicitExternal ||
+        extBindingPresent ||
+        hasMultipleExistingExternalBindings ||
+        extProbe.sandboxBlocked ||
+        identity.probeSandboxBlocked
+    );
   const extSafety = needExtSafety
     ? validateExternalDirSafety(extPaths.externalDir, identity, env, [
         extPaths.rootPrepDir,
@@ -2621,7 +2638,9 @@ export function resolveState({
         extPaths.runtimeDir,
       ])
     : { safe: true, sandboxBlocked: false, reason: null, error: null, canonicalDir: null };
-  const extSandboxBlocked = Boolean(extSafety.sandboxBlocked || extProbe.sandboxBlocked || identity.probeSandboxBlocked);
+  const extSandboxBlocked = skipExternalProbes
+    ? false
+    : Boolean(extSafety.sandboxBlocked || extProbe.sandboxBlocked || identity.probeSandboxBlocked);
 
   let hasInRepoDir = false;
   try {
@@ -2646,7 +2665,7 @@ export function resolveState({
   else if (hasInRepoState) activeMode = 'in-repo';
   else if (extBindingPresent || hasMultipleExistingExternalBindings || extSandboxBlocked) activeMode = 'external';
 
-  const externalDormant = activeMode === 'in-repo' && (extBindingPresent || hasMultipleExistingExternalBindings);
+  const externalDormant = !skipExternalProbes && activeMode === 'in-repo' && (extBindingPresent || hasMultipleExistingExternalBindings);
   let unretiredPrepDrafts;
   if (extSandboxBlocked) {
     unretiredPrepDrafts = {
