@@ -27,4 +27,5 @@ This repository is the canonical source of `truth-lines`. For pre-code alignment
 
 Before opening or updating a PR—and after any subsequent edits before merge—install verification devDependencies (`npm ci`) if needed, then run deterministic verification on final `HEAD` via the zero-copy `trust-gates` runner pinned in [`.trust-gates/config.json`](.trust-gates/config.json) (see [`.github/workflows/verify.yml`](.github/workflows/verify.yml) for CI parity):
 
-- Local installed skill: `node <trust-gates-skill-dir>/scripts/run-gates.mjs --repo .` (or `npm run verify` via the pinned zero-copy package runner; executes the verification gates and receipt path declared in `.trust-gates/config.json`)
+- Clean-tree / CI parity run: `node <trust-gates-skill-dir>/scripts/run-gates.mjs --repo .` (or `npm run verify` via the pinned zero-copy package runner; executes the verification gates and receipt path declared in `.trust-gates/config.json`)
+- Local pre-PR branch ratchet: `node <trust-gates-skill-dir>/scripts/run-gates.mjs --repo . --branch --base "$(git merge-base main HEAD)"` (checks committed branch weakening against `main` in addition to the clean-tree gates)
