@@ -684,7 +684,7 @@ describe('verify-hygiene.mjs (5-layer DAG, headers, neutrality, manifests)', () 
         fs.writeFileSync(refFile, `${origRef}\nPath leak: ${homePath}\n`, 'utf8');
         assert.ok(verifyRepo(dir).errors.some(e => e.includes('local user path leak')), `Expected home path leak for ${homePath}`);
       }
-      fs.writeFileSync(refFile, `${origRef}\nLegacy ref: iplex\n`, 'utf8');
+      fs.writeFileSync(refFile, `${origRef}\nHost-hack ref: AskUserQuestion\n`, 'utf8');
       assert.ok(verifyRepo(dir).errors.some(e => e.includes('forbidden private/host-hack term')));
 
       // 2. One-way 5-layer DAG enforcement (inline links, reference-style definitions, and fake frontmatter)

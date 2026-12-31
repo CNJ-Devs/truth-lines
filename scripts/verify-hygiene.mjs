@@ -138,7 +138,7 @@ function isWeakeningTgGitignoreNegation(line) {
   return false;
 }
 const SKILL_WIDE_FORBIDDEN_RE =
-  /\b(iplex|ipscout|ipvise|upfledge|AskUserQuestion|request_user_input_async|clock\.sleep|CLAUDE\.md)\b/i;
+  /\b(AskUserQuestion|request_user_input_async|clock\.sleep|CLAUDE\.md)\b/i;
 // Catch macOS (/Users/<name>), Linux (/home/<name>), and Windows (C:\Users\<name>) home paths
 // (Unicode-aware) while keeping lowercase web routes like `/users/123` exempt.
 const LOCAL_USER_PATH_RE =
