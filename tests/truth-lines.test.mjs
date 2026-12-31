@@ -1921,6 +1921,42 @@ describe('resolve-state.mjs (unified <state-root>, external zero-footprint, rule
     assert.equal(deriveWorktreeKey('C:/work/wt-feature-a'), 'wt-feature-a-c05db0e2bc55');
   });
 
+  it('matches all shared canonical repoId and repoKey conformance vectors', () => {
+    const fixturePath = path.join(REPO_ROOT, 'tests/fixtures/repo-id-vectors.json');
+    const vectors = JSON.parse(fs.readFileSync(fixturePath, 'utf8'));
+    assert.equal(vectors.valid.length, 17);
+    assert.equal(vectors.invalid.length, 28);
+    for (const vec of vectors.valid) {
+      const gotId = normalizeRepoId(vec.input);
+      assert.equal(gotId, vec.expected, `normalizeRepoId mismatch for valid input ${JSON.stringify(vec.input)}`);
+      assert.equal(normalizeRepoId(gotId), gotId, `normalizeRepoId must be idempotent for ${JSON.stringify(gotId)}`);
+      assert.equal(
+        deriveRepoKey(gotId),
+        vec.expectedRepoKey,
+        `deriveRepoKey mismatch for valid input ${JSON.stringify(vec.input)}`
+      );
+    }
+    for (const raw of vectors.invalid) {
+      assert.equal(normalizeRepoId(raw), null, `Expected null for invalid repoId input ${JSON.stringify(raw)}`);
+    }
+
+    // Supplementary single-letter host:port, single-letter host, and reserved/case-variant local host checks
+    for (const invalidUrl of [
+      'https://a:8080/org/repo.git',
+      'ssh://git@a:2222/org/repo.git',
+      'https://C:8443/org/repo.git',
+      'LOCAL/org/repo',
+      'LOCAL:80/org/repo',
+    ]) {
+      assert.equal(normalizeRepoId(invalidUrl), null, `Expected null for ${JSON.stringify(invalidUrl)}`);
+    }
+    assert.equal(normalizeRepoId('https://a/org/repo.git'), 'a/org/repo');
+    assert.equal(normalizeRepoId('https://a:443/org/repo.git'), 'a/org/repo');
+    assert.equal(normalizeRepoId('a/org/repo'), 'a/org/repo');
+    assert.equal(normalizeRepoId('localhost/org/repo'), 'localhost/org/repo');
+    assert.equal(normalizeRepoId('local.example.com/org/repo'), 'local.example.com/org/repo');
+  });
+
   it('validates in-repo zero-config, tracked rules.md + repeatable --rule-doc, inputs_hash verification, and fail-closed checks', () => {
     const base = makePersistDir('.tl-inrepo-');
     const repo = path.join(base, 'repo');
@@ -2574,13 +2610,29 @@ describe('resolve-state.mjs (unified <state-root>, external zero-footprint, rule
     assert.equal(protoSelected.state, 'ready', protoSelected.reasons.join('; '));
     assert.equal(protoSelected.repo.repoId, 'github.com/example-org/proto-b');
 
-    // 7b. Non-Git --remote fails closed; CLI rejects duplicate options
+    // 7b. Non-Git --remote and conflicting mode flags fail closed; CLI rejects duplicate options
     const nonGitDir = path.join(base, 'non-git-dir');
     fs.mkdirSync(nonGitDir, { recursive: true });
     assert.throws(
       () => resolveState({ repoDir: nonGitDir, remote: 'origin', env, homeDir: base }),
       /cannot be used outside a Git repository/
     );
+    for (const conflictOpts of [
+      { inRepo: true, external: true },
+      { inRepo: true, externalDir: extDir },
+      { inRepo: true, workspaceDir: extDir },
+    ]) {
+      assert.throws(
+        () => resolveState({ repoDir: repo, ...conflictOpts, env, homeDir: base }),
+        /--in-repo cannot be combined/
+      );
+    }
+    const conflictCli = spawnSync(process.execPath, [RESOLVE_STATE_CLI, '--repo', repo, '--in-repo', '--external'], {
+      encoding: 'utf8',
+      env,
+    });
+    assert.equal(conflictCli.status, 1);
+    assert.match(conflictCli.stderr, /--in-repo cannot be combined/);
     for (const dupArgs of [
       ['--repo', repo, '--repo', repo],
       ['--repo', repo, '--external-dir', extDir, '--external-dir', extDirClone],
@@ -2634,8 +2686,53 @@ describe('resolve-state.mjs (unified <state-root>, external zero-footprint, rule
         assert.equal(dormantBlocked.activeMode, 'in-repo');
         assert.equal(dormantBlocked.state, 'ready', dormantBlocked.reasons.join('; '));
         assert.equal(dormantBlocked.external.unretiredPrepDrafts.status, 'blocked');
+
+        // Explicit --in-repo skips out-of-repo external probes (including multi-remote binding probes) even under 0o000 HOME/XDG_CONFIG_HOME
+        for (const opts of [
+          {
+            label: 'tracked .truth-lines with explicit remote',
+            remote: 'origin',
+            env: makeNonVolEnv({ HOME: lockedParent, XDG_CONFIG_HOME: lockedParent }),
+            homeDir: lockedParent,
+          },
+          {
+            label: 'tracked .truth-lines with multi-remote auto-selection',
+            remote: undefined,
+            env: makeNonVolEnv({ HOME: lockedParent, XDG_CONFIG_HOME: lockedParent, TRUTH_LINES_HOME: lockedParent }),
+            homeDir: lockedParent,
+          },
+        ]) {
+          const explicitInRepo = resolveState({
+            repoDir: repo,
+            inRepo: true,
+            remote: opts.remote,
+            env: opts.env,
+            homeDir: opts.homeDir,
+          });
+          assert.equal(explicitInRepo.activeMode, 'in-repo', opts.label);
+          assert.equal(explicitInRepo.state, 'ready', `${opts.label}: ${explicitInRepo.reasons.join('; ')}`);
+          assert.equal(explicitInRepo.external.safety.sandboxBlocked, false, opts.label);
+          assert.equal(explicitInRepo.external.unretiredPrepDrafts.status, 'none', opts.label);
+          assert.equal(explicitInRepo.external.dormant, false, opts.label);
+          assert.equal(explicitInRepo.external.bindingPresent, false, opts.label);
+        }
+
         runGit(repo, ['rm', '-rf', '-q', '--cached', '.truth-lines']);
         fs.rmSync(path.join(repo, '.truth-lines'), { recursive: true, force: true });
+
+        // Zero-config repo (no .truth-lines/) with explicit --in-repo also stays ready without probing locked external paths
+        const explicitInRepoZeroCfg = resolveState({
+          repoDir: repo,
+          inRepo: true,
+          env: makeNonVolEnv({ HOME: lockedParent, XDG_CONFIG_HOME: lockedParent }),
+          homeDir: lockedParent,
+        });
+        assert.equal(explicitInRepoZeroCfg.activeMode, 'in-repo');
+        assert.equal(explicitInRepoZeroCfg.state, 'ready', explicitInRepoZeroCfg.reasons.join('; '));
+        assert.equal(explicitInRepoZeroCfg.external.safety.sandboxBlocked, false);
+        assert.equal(explicitInRepoZeroCfg.external.unretiredPrepDrafts.status, 'none');
+        assert.equal(explicitInRepoZeroCfg.external.dormant, false);
+        assert.equal(explicitInRepoZeroCfg.external.bindingPresent, false);
       } finally {
         fs.chmodSync(lockedParent, 0o700);
       }
